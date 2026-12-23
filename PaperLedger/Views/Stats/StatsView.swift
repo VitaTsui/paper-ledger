@@ -27,6 +27,7 @@ struct PeriodStatsContent: View {
     @Query private var entries: [LedgerEntry]
     @State private var kind: EntryKind = .expense
     @State private var showAllNotes = false
+    @State private var exporting = false
 
     init(period: Period) {
         self.period = period
@@ -37,21 +38,11 @@ struct PeriodStatsContent: View {
     }
 
     var body: some View {
-        let expense = Stats.total(entries, kind: .expense)
-        let income = Stats.total(entries, kind: .income)
         let sums = Stats.byCategory(entries, kind: kind)
         let total = Stats.total(entries, kind: kind)
 
         VStack(spacing: 16) {
-            // 汇总
-            HStack {
-                summary("支出", expense, Theme.expense)
-                Divider().frame(height: 36)
-                summary("收入", income, Theme.income)
-                Divider().frame(height: 36)
-                summary("结余", income - expense, Theme.ink)
-            }
-            .paperCard()
+            StatsSummaryCard(entries: entries)
 
             let pending = entries.filter(\.fxPending).count
             if pending > 0 {
@@ -63,17 +54,12 @@ struct PeriodStatsContent: View {
             KindSwitch(kind: $kind)
 
             if sums.isEmpty {
-                Text("\(period.noun)还没有\(kind.title)记录")
-                    .font(Theme.hand(16))
-                    .foregroundStyle(Theme.inkSoft)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 40)
-                    .paperCard()
+                StatsEmptyCard(period: period, kind: kind)
             } else {
-                donut(sums, total: total)
-                ranking(sums, total: total)
-                noteRanking(Stats.byNote(entries, kind: kind))
-                daily
+                StatsDonut(sums: sums, total: total, kind: kind)
+                StatsRanking(sums: sums, total: total)
+                StatsNotes(notes: Stats.byNote(entries, kind: kind), showAll: $showAllNotes)
+                StatsDaily(entries: entries, kind: kind, period: period)
             }
 
             NavigationLink {
@@ -88,10 +74,45 @@ struct PeriodStatsContent: View {
                 .foregroundStyle(Theme.ink)
                 .paperCard()
             }
+
+            Button { exporting = true } label: {
+                HStack {
+                    DoodleIcon(.export, size: 20)
+                    Text("导出统计图片").font(Theme.handBold(16))
+                    Spacer()
+                    DoodleIcon(.chevronRight, size: 14).foregroundStyle(Theme.inkSoft)
+                }
+                .foregroundStyle(Theme.ink)
+                .paperCard()
+            }
+            .accessibilityLabel("导出统计图片")
+        }
+        .sheet(isPresented: $exporting) {
+            StatsExportSheet(period: period, entries: entries, kind: kind)
         }
     }
+}
 
-    private func summary(_ title: String, _ cents: Int, _ color: Color) -> some View {
+// MARK: - 统计的各块：统计页和导出图共用
+
+/// 支出、收入、结余
+struct StatsSummaryCard: View {
+    let entries: [LedgerEntry]
+
+    var body: some View {
+        let expense = Stats.total(entries, kind: .expense)
+        let income = Stats.total(entries, kind: .income)
+        HStack {
+            cell("支出", expense, Theme.expense)
+            Divider().frame(height: 36)
+            cell("收入", income, Theme.income)
+            Divider().frame(height: 36)
+            cell("结余", income - expense, Theme.ink)
+        }
+        .paperCard()
+    }
+
+    private func cell(_ title: String, _ cents: Int, _ color: Color) -> some View {
         VStack(spacing: 4) {
             Text(title).font(Theme.hand(13)).foregroundStyle(Theme.inkSoft)
             Text(Money.format(cents)).font(Theme.handBold(18)).foregroundStyle(color)
@@ -99,8 +120,29 @@ struct PeriodStatsContent: View {
         }
         .frame(maxWidth: .infinity)
     }
+}
 
-    private func donut(_ sums: [CategorySum], total: Int) -> some View {
+struct StatsEmptyCard: View {
+    let period: Period
+    let kind: EntryKind
+
+    var body: some View {
+        Text("\(period.noun)还没有\(kind.title)记录")
+            .font(Theme.hand(16))
+            .foregroundStyle(Theme.inkSoft)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 40)
+            .paperCard()
+    }
+}
+
+/// 分类占比环图，中间是总额
+struct StatsDonut: View {
+    let sums: [CategorySum]
+    let total: Int
+    let kind: EntryKind
+
+    var body: some View {
         Chart(sums) { s in
             SectorMark(angle: .value("金额", s.cents), innerRadius: .ratio(0.62), angularInset: 1.5)
                 .foregroundStyle(Color(hex: s.colorHex))
@@ -121,8 +163,13 @@ struct PeriodStatsContent: View {
         .frame(height: 220)
         .paperCard()
     }
+}
 
-    private func ranking(_ sums: [CategorySum], total: Int) -> some View {
+struct StatsRanking: View {
+    let sums: [CategorySum]
+    let total: Int
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("分类排行").font(Theme.handBold(16))
             ForEach(sums) { s in
@@ -150,13 +197,18 @@ struct PeriodStatsContent: View {
         .foregroundStyle(Theme.ink)
         .paperCard()
     }
+}
 
-    /// 名目统计：同一名目记了几次、一共多少。默认只列前 8 个
-    @ViewBuilder
-    private func noteRanking(_ notes: [NoteSum]) -> some View {
+/// 名目统计：同一名目记了几次、一共多少。有 showAll 时默认只列前 8 个、可展开；没有（导出图）就全列
+struct StatsNotes: View {
+    let notes: [NoteSum]
+    var showAll: Binding<Bool>?
+    private let limit = 8
+
+    var body: some View {
         if !notes.isEmpty {
-            let limit = 8
-            let shown = showAllNotes ? notes : Array(notes.prefix(limit))
+            let expanded = showAll?.wrappedValue ?? true
+            let shown = expanded ? notes : Array(notes.prefix(limit))
             VStack(alignment: .leading, spacing: 10) {
                 Text("名目统计").font(Theme.handBold(16))
                 ForEach(shown) { n in
@@ -170,9 +222,9 @@ struct PeriodStatsContent: View {
                     .accessibilityLabel("\(n.name) \(n.count)次 \(Money.format(n.cents))")
                     .accessibilityIdentifier("noteSum")
                 }
-                if notes.count > limit {
-                    Button(showAllNotes ? "收起" : "展开全部 \(notes.count) 个") {
-                        withAnimation(.snappy) { showAllNotes.toggle() }
+                if let showAll, notes.count > limit {
+                    Button(showAll.wrappedValue ? "收起" : "展开全部 \(notes.count) 个") {
+                        withAnimation(.snappy) { showAll.wrappedValue.toggle() }
                     }
                     .font(Theme.hand(14))
                     .frame(maxWidth: .infinity)
@@ -182,11 +234,17 @@ struct PeriodStatsContent: View {
             .paperCard()
         }
     }
+}
 
-    private var daily: some View {
+struct StatsDaily: View {
+    let entries: [LedgerEntry]
+    let kind: EntryKind
+    let period: Period
+
+    var body: some View {
         let byDay = Dictionary(grouping: entries.filter { $0.kind == kind }) { $0.date.startOfDay }
             .map { (day: $0.key, cents: $0.value.reduce(0) { $0 + $1.baseCents }) }
-        return VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 10) {
             Text("每日\(kind.title)").font(Theme.handBold(16)).foregroundStyle(Theme.ink)
             Chart(byDay, id: \.day) { d in
                 BarMark(x: .value("日期", d.day, unit: .day), y: .value("金额", Double(d.cents) / 100))
