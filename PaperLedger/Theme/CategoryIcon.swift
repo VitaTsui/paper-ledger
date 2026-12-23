@@ -18,7 +18,7 @@ enum CategoryIcons {
         "🎬": "film-slate", "🎤": "microphone-stage", "📚": "book-open", "✏️": "pencil-simple", "💊": "pill",
         "🏥": "first-aid", "🏋️": "barbell", "🎁": "gift", "🧧": "envelope-simple", "🐱": "cat", "🐶": "dog",
         "👶": "baby", "🌷": "flower-tulip", "💰": "money", "📈": "chart-line-up", "💼": "briefcase",
-        "✨": "sparkle", "💳": "credit-card", "🏦": "bank", "🚗": "car", "📦": "package", "📌": "tag",
+        "✨": "sparkle", "💳": "credit-card", "🏦": "bank", "🚗": "car", "🅿️": "letter-circle-p", "🅿": "letter-circle-p", "📦": "package", "📌": "tag",
     ]
 
     static func migrateLegacy(in context: ModelContext) {
