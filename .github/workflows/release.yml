@@ -1,0 +1,55 @@
+# 发版：main 上 project.yml 的 MARKETING_VERSION 变了，就构建无签名 IPA，
+# 构建成功后才创建 Release（tag v<版本>）并把 IPA 挂上去；tag 已存在时跳过。
+# 先构建后建 Release：构建挂了的结果是「没有 Release、工作流标红」，不会出现没有安装包的空 Release。
+name: release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: 读取版本号并检查 tag
+        id: ver
+        run: |
+          VERSION=$(sed -n 's/^ *MARKETING_VERSION: *"\{0,1\}\([0-9.]*\)"\{0,1\}.*/\1/p' project.yml | head -1)
+          [ -n "$VERSION" ] || { echo "::error::没能从 project.yml 读到 MARKETING_VERSION"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "v$VERSION 已发过，跳过"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 选用最新的 Xcode
+        if: steps.ver.outputs.skip == 'false'
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          xcodebuild -version
+          brew install xcodegen
+
+      - name: 构建无签名 IPA
+        if: steps.ver.outputs.skip == 'false'
+        run: bash scripts/build-ipa.sh
+
+      - name: 创建 Release
+        if: steps.ver.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          gh release create "v$VERSION" dist/*.ipa \
+            --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes

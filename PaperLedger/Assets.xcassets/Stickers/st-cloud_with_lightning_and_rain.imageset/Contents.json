@@ -1,0 +1,16 @@
+{
+ "images": [
+  {
+   "filename": "cloud_with_lightning_and_rain.png",
+   "idiom": "universal",
+   "scale": "3x"
+  }
+ ],
+ "info": {
+  "author": "xcode",
+  "version": 1
+ },
+ "properties": {
+  "compression-type": "lossy"
+ }
+}
