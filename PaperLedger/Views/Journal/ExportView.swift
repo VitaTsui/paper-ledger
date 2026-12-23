@@ -56,8 +56,8 @@ enum LunarDay {
 /// 拼好的版面：哪一格放哪一天，每页的日期印在哪
 struct ExportLayout: Equatable {
     var pages: [ExportCell: Date]
-    /// 每页都印上自己的日期
-    var showDates = true
+    /// 每页都印上自己的日期；默认不印，要的时候点「印日期」打开
+    var showDates = false
     /// 日期后面带不带「周几」、农历日
     var dateStyle = DateMarkStyle()
     /// 每页日期的摆法；没调过的用默认（左上角）
