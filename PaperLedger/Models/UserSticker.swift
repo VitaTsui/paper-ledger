@@ -149,14 +149,18 @@ struct BrushStroke: Codable, Equatable {
     var fill: Bool = false
     /// 整张：把整张照片都补上（擦掉时整张去掉），points 为空。魔术擦先整张选上，再点背景擦掉
     var all: Bool = false
+    /// 只留这块：点了一下，只留下和点到的地方连在一起的那一块，其余的都去掉（points 只有点的那个位置）。
+    /// 几个东西粘在一起时，先用擦除沿分界线画一道分开，再点想要的那块
+    var keep: Bool = false
 
-    init(erase: Bool, width: Double, points: [CGPoint], snap: Bool = false, fill: Bool = false, all: Bool = false) {
+    init(erase: Bool, width: Double, points: [CGPoint], snap: Bool = false, fill: Bool = false, all: Bool = false, keep: Bool = false) {
         self.erase = erase
         self.width = width
         self.points = points
         self.snap = snap
         self.fill = fill
         self.all = all
+        self.keep = keep
     }
 
     /// 整张选上
@@ -171,6 +175,7 @@ struct BrushStroke: Codable, Equatable {
         snap = try c.decodeIfPresent(Bool.self, forKey: .snap) ?? false
         fill = try c.decodeIfPresent(Bool.self, forKey: .fill) ?? false
         all = try c.decodeIfPresent(Bool.self, forKey: .all) ?? false
+        keep = try c.decodeIfPresent(Bool.self, forKey: .keep) ?? false
     }
 
     /// 手指画的线会抖：每个点取前后 radius 个点的平均，首尾两点不动（线不会缩短）
@@ -324,6 +329,10 @@ enum SubjectLifter {
             if s.all {
                 ctx.setFillColor(gray: s.erase ? 0 : 1, alpha: 1)
                 ctx.fill(CGRect(origin: .zero, size: size))
+            } else if s.keep {
+                guard let p = s.points.first, let data = ctx.data else { continue }
+                StrokeSnap.keepPiece(at: (x: Int(p.x * size.width), y: Int(p.y * size.height)),
+                                     mask: data.assumingMemoryBound(to: UInt8.self), bpr: ctx.bytesPerRow, width: w, height: h)
             } else if s.fill {
                 guard let px, let p = s.points.first, let data = ctx.data else { continue }
                 StrokeSnap.fillRegion(erase: s.erase, at: (x: Int(p.x * size.width), y: Int(p.y * size.height)),
@@ -350,7 +359,7 @@ enum SubjectLifter {
     /// 涂到哪算哪的笔画：起伏小于大约半个笔宽的都抹平，力度按最细的那笔算，细笔才不会被抹没。
     /// 贴边的笔画边已经跟着照片走了，只去掉零星的单个像素、把锯齿边磨顺。点选同色的边就是照片里的边，不修
     static func finished(_ raw: CGImage, strokes: [BrushStroke]) -> CGImage {
-        let strokes = strokes.filter { !$0.points.isEmpty && !$0.fill }
+        let strokes = strokes.filter { !$0.points.isEmpty && !$0.fill && !$0.keep }
         let size = CGSize(width: raw.width, height: raw.height)
         var out = raw
         for group in [strokes.filter { !$0.snap }, strokes.filter(\.snap)] where !group.isEmpty {

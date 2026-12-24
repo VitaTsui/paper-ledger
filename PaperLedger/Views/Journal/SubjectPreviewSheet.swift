@@ -5,7 +5,8 @@ import SwiftUI
 struct PanZoom: Equatable {
     var zoom: CGFloat = 1
     var pan: CGSize = .zero
-    static let maxZoom: CGFloat = 6
+    /// 最多放大 20 倍：照片最长边 2048 像素，放满约 360 点宽的画布后再放 20 倍，一个像素约 3 点宽，抠边、擦缝能看清单个像素
+    static let maxZoom: CGFloat = 20
 
     /// 原来摆在 box 的图，放大平移后在视图里的位置
     func apply(_ box: CGRect, in size: CGSize) -> CGRect {

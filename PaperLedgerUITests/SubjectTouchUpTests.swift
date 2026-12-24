@@ -63,6 +63,11 @@ final class SubjectTouchUpTests: XCTestCase {
         XCTAssertEqual(canvas.value as? String, "3笔")
         XCTAssertTrue(app.buttons["tool-魔术擦"].isSelected)
         shot("2-magic")
+        // 只留这块：点一下的工具，没有笔粗细；点在刚擦掉的地方提示一下，不算一步
+        app.buttons["tool-只留这块"].tap()
+        XCTAssertFalse(app.buttons["snapToggle"].exists)
+        outside.tap()
+        XCTAssertEqual(canvas.value as? String, "3笔")
         app.navigationBars["编辑主体"].buttons["完成"].tap()
 
         XCTAssertTrue(app.buttons["编辑主体"].staticTexts["已编辑"].waitForExistence(timeout: 3)

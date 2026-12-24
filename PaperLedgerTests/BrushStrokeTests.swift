@@ -213,4 +213,33 @@ final class BrushStrokeTests: XCTestCase {
         let data = try JSONEncoder().encode([BrushStroke.wholePhoto])
         XCTAssertEqual(try JSONDecoder().decode([BrushStroke].self, from: data), [.wholePhoto])
     }
+
+    // MARK: 只留这块
+
+    /// 两块中间有一条窄桥连着（像两个人挨着）：直接点左边那块，两块都留着（连在一起）；
+    /// 先用擦除沿桥切一刀再点左边，右边那块去掉
+    func testKeepPieceAfterCut() {
+        let ctx = CGContext(data: nil, width: 200, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+        ctx.setFillColor(gray: 1, alpha: 1)
+        ctx.fill(CGRect(x: 20, y: 20, width: 60, height: 60))
+        ctx.fill(CGRect(x: 120, y: 20, width: 60, height: 60))
+        ctx.fill(CGRect(x: 80, y: 45, width: 40, height: 10))   // 桥
+        let base = ctx.makeImage()!
+        let tap = BrushStroke(erase: false, width: 0, points: [CGPoint(x: 0.25, y: 0.5)], keep: true)
+        let joined = SubjectLifter.applying([tap], to: base, photo: redImage())
+        XCTAssertEqual(gray(joined, 150, 50), 255, "没切开：连着的都算这一块")
+        let cut = BrushStroke(erase: true, width: 0.05, points: [CGPoint(x: 0.5, y: 0.3), CGPoint(x: 0.5, y: 0.7)])
+        let m = SubjectLifter.applying([cut, tap], to: base, photo: redImage())
+        XCTAssertEqual(gray(m, 50, 50), 255)      // 点的那块留着
+        XCTAssertEqual(gray(m, 150, 50), 0)       // 切开后的另一块去掉
+        XCTAssertEqual(gray(m, 110, 50), 0)       // 桥的另一半也去掉
+    }
+
+    func testKeepTapOutsideDoesNothing() {
+        let tap = BrushStroke(erase: false, width: 0, points: [CGPoint(x: 0.5, y: 0.5)], keep: true)
+        let m = SubjectLifter.applying([.wholePhoto, BrushStroke(erase: true, width: 0.2, points: [CGPoint(x: 0.5, y: 0.5)]), tap],
+                                       to: SubjectLifter.blankMask(200, 100), photo: redImage())
+        XCTAssertEqual(gray(m, 10, 10), 255, "点在擦掉的地方：不动，其余还在")
+    }
 }

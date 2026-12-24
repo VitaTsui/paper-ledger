@@ -2,7 +2,7 @@ import SwiftUI
 
 /// 编辑主体：系统找的主体缺了一块、多带了背景，或者干脆没找到，在这里改。
 /// 画布直接显示成品的样子：留下的部分清楚显示，擦掉的部分只剩淡淡的影子；按住「按住看原图」对照原来的照片。
-/// 三个工具：魔术擦（点背景，一片同色的都擦掉）、擦除（手指涂哪擦哪）、恢复（手指涂哪补哪）。两根手指缩放、拖动
+/// 四个工具：魔术擦（点背景，一片同色的都擦掉）、擦除（手指涂哪擦哪）、恢复（手指涂哪补哪）、只留这块（点一块，其余去掉）。两根手指缩放、拖动
 struct SubjectTouchUpSheet: View {
     let photo: CGImage
     /// 选中主体的遮罩（还没叠涂抹）
@@ -29,12 +29,13 @@ struct SubjectTouchUpSheet: View {
     private let photoImage: UIImage
 
     enum Tool: CaseIterable, Hashable {
-        case magic, erase, restore
+        case magic, erase, restore, keep
         var title: String {
             switch self {
             case .magic: "魔术擦"
             case .erase: "擦除"
             case .restore: "恢复"
+            case .keep: "只留这块"
             }
         }
         var icon: String {
@@ -42,6 +43,7 @@ struct SubjectTouchUpSheet: View {
             case .magic: "wand.and.stars"
             case .erase: "eraser"
             case .restore: "paintbrush.pointed"
+            case .keep: "hand.tap"
             }
         }
         var hint: String {
@@ -49,8 +51,11 @@ struct SubjectTouchUpSheet: View {
             case .magic: "点一下背景：和它颜色相近、连成一片的都擦掉"
             case .erase: "手指涂过的地方擦掉"
             case .restore: "手指涂过的地方补回来"
+            case .keep: "点想要的那块，和它连着的留下，其余都去掉。几个粘在一起的，先用细笔「擦除」（关掉贴边）沿分界线画一道分开"
             }
         }
+        /// 点一下的工具（不是涂的）
+        var taps: Bool { self == .magic || self == .keep }
     }
 
     enum BrushSize: CaseIterable, Hashable {
@@ -100,7 +105,7 @@ struct SubjectTouchUpSheet: View {
 
                 // 只有涂的工具才有笔粗细、贴边
                 HStack(spacing: 10) {
-                    if tool != .magic {
+                    if !tool.taps {
                         PaperSegmented(selection: $brush, title: \.title, fontSize: 13)
                             .frame(width: 150)
                         snapButton
@@ -134,20 +139,20 @@ struct SubjectTouchUpSheet: View {
 
     private var hintText: String {
         var t = tool.hint
-        if tool != .magic && snap { t += "（贴边：只" + (tool == .erase ? "擦" : "补") + "和周围颜色不同的部分）" }
+if !tool.taps && snap { t += "（贴边：只" + (tool == .erase ? "擦" : "补") + "和周围颜色不同的部分）" }
         return t + "。两根手指缩放、拖动"
     }
 
     // MARK: 工具
 
     private var toolBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             ForEach(Tool.allCases, id: \.self) { t in
                 let on = tool == t
                 Button { tool = t } label: {
                     VStack(spacing: 3) {
-                        Image(systemName: t.icon).font(.system(size: 20, weight: .semibold))
-                        Text(t.title).font(Theme.hand(14))
+                        Image(systemName: t.icon).font(.system(size: 19, weight: .semibold))
+                        Text(t.title).font(Theme.hand(13)).lineLimit(1).minimumScaleFactor(0.8)
                     }
                     .foregroundStyle(on ? Theme.paper : Theme.ink)
                     .frame(maxWidth: .infinity).padding(.vertical, 8)
@@ -216,7 +221,7 @@ struct SubjectTouchUpSheet: View {
                             .shadow(color: .black.opacity(0.45), radius: 1.5)
                             .shadow(color: .black.opacity(0.25), radius: 4, y: 1), r)
                     }
-                    if !current.isEmpty, tool != .magic { strokePreview(r, size: size) }
+                    if !current.isEmpty, !tool.taps { strokePreview(r, size: size) }
                 }
             }
             .frame(width: size.width, height: size.height, alignment: .topLeading)
@@ -229,7 +234,8 @@ struct SubjectTouchUpSheet: View {
         }
     }
 
-    /// 正在涂的这一笔马上显示结果：恢复 = 露出原图，擦除 = 变回纸面上的影子
+    /// 正在涂的这一笔马上显示结果：恢复 = 露出原图，擦除 = 变回纸面上的影子。
+    /// 不描轮廓：strokedPath 是每一小段各自的轮廓叠在一起，描边会把段与段之间的接缝线都画出来
     private func strokePreview(_ r: CGRect, size: CGSize) -> some View {
         let restore = tool == .restore
         return ZStack(alignment: .topLeading) {
@@ -243,9 +249,6 @@ struct SubjectTouchUpSheet: View {
             }
             .frame(width: size.width, height: size.height, alignment: .topLeading)
             .mask(StrokeShape(points: current, width: brush.points))
-            StrokeShape(points: current, width: brush.points)
-                .stroke(restore ? Theme.income : Theme.expense, lineWidth: 1.5)
-                .opacity(0.8)
         }
     }
 
@@ -259,7 +262,7 @@ struct SubjectTouchUpSheet: View {
             drawing = true
             current = [p]
         case .oneMoved(let p):
-            guard drawing, tool != .magic else { return }
+            guard drawing, !tool.taps else { return }
             if let last = current.last, hypot(p.x - last.x, p.y - last.y) < 1.5 { return }
             current.append(p)
         case .twoBegan:
@@ -277,7 +280,9 @@ struct SubjectTouchUpSheet: View {
                 let norm = { (p: CGPoint) in CGPoint(x: (p.x - r.minX) / r.width, y: (p.y - r.minY) / r.height) }
                 if tool == .magic, let p = current.first, r.contains(p) {
                     magic(at: norm(p))
-                } else if tool != .magic, !current.isEmpty {
+                } else if tool == .keep, let p = current.first, r.contains(p) {
+                    keepPiece(at: norm(p))
+                } else if !tool.taps, !current.isEmpty {
                     commit(BrushStroke(erase: tool == .erase, width: Double(brush.points / r.width),
                                        points: BrushStroke.smoothed(current).map(norm), snap: snap))
                 }
@@ -297,6 +302,15 @@ struct SubjectTouchUpSheet: View {
             return
         }
         commit(BrushStroke(erase: true, width: 0, points: [p], fill: true))
+    }
+
+    /// 只留这块：点在已经不在贴纸里的地方没有「这块」可留，说明一下，不加一步空操作
+    private func keepPiece(at p: CGPoint) {
+        guard let mask, SubjectLifter.kept(mask, at: p) else {
+            say("这里不在贴纸里，点想留下的那块")
+            return
+        }
+        commit(BrushStroke(erase: false, width: 0, points: [p], keep: true))
     }
 
     private func startFromWhole() {
