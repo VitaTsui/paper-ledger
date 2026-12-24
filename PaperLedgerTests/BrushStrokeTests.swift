@@ -198,4 +198,19 @@ final class BrushStrokeTests: XCTestCase {
         XCTAssertEqual(gray(m, 10, 50), 0)
         XCTAssertEqual(gray(m, 140, 50), 0)
     }
+
+    /// 魔术擦：整张选上，点一下黑底——字之间、字外面的黑都去掉，字里面的黑（被白边围住）和白边留着
+    func testMagicEraseKeepsLetters() {
+        let tap = BrushStroke(erase: true, width: 0, points: [CGPoint(x: 0.02, y: 0.05)], fill: true)
+        let m = SubjectLifter.applying([.wholePhoto, tap], to: SubjectLifter.blankMask(200, 100), photo: logo())
+        XCTAssertEqual(gray(m, 5, 5), 0)          // 外面的黑
+        XCTAssertEqual(gray(m, 100, 50), 0)       // 字缝
+        XCTAssertEqual(gray(m, 60, 50), 255)      // 字里面的黑
+        XCTAssertEqual(gray(m, 31, 50), 255)      // 白边
+    }
+
+    func testWholePhotoRoundTrip() throws {
+        let data = try JSONEncoder().encode([BrushStroke.wholePhoto])
+        XCTAssertEqual(try JSONDecoder().decode([BrushStroke].self, from: data), [.wholePhoto])
+    }
 }

@@ -88,6 +88,8 @@ struct SubjectPickerView: View {
     /// 涂抹修补：系统找的主体缺了 / 多了，用手指补上、擦掉（坐标相对于 workPhoto）
     @State private var strokes: [BrushStroke] = []
     @State private var showTouchUp = false
+    /// 涂抹修补页以魔术擦打开（整张选上，点背景擦掉）
+    @State private var touchUpMagic = false
     /// 原图 / 拍立得：裁剪整张照片
     @State private var showPhotoCrop = false
     /// 这台设备根本不能抠主体（模拟器）：不给「主体」和框选
@@ -166,7 +168,7 @@ struct SubjectPickerView: View {
                     SubjectTouchUpSheet(photo: analysis.image,
                                         base: (try? SubjectLifter.mask(analysis, instances: selected, strokes: [])) ??
                                             SubjectLifter.blankMask(analysis.image.width, analysis.image.height),
-                                        strokes: strokes) { s in
+                                        strokes: strokes, magic: touchUpMagic) { s in
                         guard s != strokes else { return }
                         strokes = s
                         crop = CropMath.full   // 主体的外框变了，原来的裁剪框对不上了
@@ -251,9 +253,15 @@ struct SubjectPickerView: View {
                 toolButton(CropMath.isFull(region) ? "框选范围" : "重新框选", icon: "crop", active: !CropMath.isFull(region)) { showRegion = true }
                 if analysis != nil {
                     toolButton(strokes.isEmpty ? "涂抹修补" : "已修补", icon: "paintbrush.pointed", active: !strokes.isEmpty) {
+                        touchUpMagic = false
                         showTouchUp = true
                     }
                     .accessibilityLabel("涂抹修补")
+                    toolButton("魔术擦", icon: "wand.and.stars", active: strokes.contains(where: \.all)) {
+                        touchUpMagic = true
+                        showTouchUp = true
+                    }
+                    .accessibilityLabel("魔术擦")
                 }
             }
         } else if !isPaper, mode == .polaroid, photoArt != nil {
@@ -289,14 +297,14 @@ struct SubjectPickerView: View {
             // 找不到主体：多半是图里东西太多（几十个一样显眼的，系统分不出哪个是主体）
             if subjectArt != nil { return "已用涂抹修补涂出主体；点右边的小图看大图、裁剪" }
             return CropMath.isFull(region)
-                ? "没找到明显的主体。图里东西很多时，点「框选范围」框出想要的一小块再找，或用「涂抹修补」自己涂出来"
+                ? "没找到明显的主体。图里东西很多时，点「框选范围」框出想要的一小块再找，或用「魔术擦」点掉背景、「涂抹修补」自己涂出来"
                 : "这块里也没找到主体，框小一点试试（一次框 1～4 个最准），或用「涂抹修补」自己涂出来"
         }
         if working { return "正在找照片里的主体…" }
         guard let analysis else { return "" }
         return selected.isEmpty && strokes.isEmpty
             ? "找到 \(analysis.instances.count) 个主体，点照片里想要的那个（可多选）"
-            : "再点主体可以取消；字缝里带着底色、缺了或多了一块，点「涂抹修补」补上、擦掉"
+            : "再点主体可以取消；缺了或多了一块，点「涂抹修补」补上、擦掉；底色是纯色的图（比如 logo），用「魔术擦」点掉背景"
     }
 
     /// 白边宽度 + 成品小图（点开看大图、裁剪）

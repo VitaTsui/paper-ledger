@@ -67,6 +67,18 @@ final class SubjectTouchUpTests: XCTestCase {
         XCTAssertEqual(app.otherElements["touchUpCanvas"].value as? String, "1笔")
         app.navigationBars["涂抹修补"].buttons["取消"].tap()
 
+        // 魔术擦：打开就整张选上（多一步），工具是点选同色 · 擦掉；点一下又多一步
+        app.buttons["魔术擦"].firstMatch.tap()
+        let magic = app.otherElements["touchUpCanvas"]
+        XCTAssertEqual(magic.value as? String, "2笔")
+        XCTAssertTrue(app.buttons["segment-点选同色"].isSelected)
+        XCTAssertTrue(app.buttons["segment-擦掉"].isSelected)
+        magic.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertEqual(magic.value as? String, "3笔")
+        shot("2b-magic")
+        app.navigationBars["涂抹修补"].buttons["完成"].tap()
+        XCTAssertTrue(stick.isEnabled)
+
         stick.tap()
         XCTAssertTrue(subjectSeg.waitForNonExistence(timeout: 5), "贴上后回到手账页")
         shot("3-page")

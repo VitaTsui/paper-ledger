@@ -50,12 +50,17 @@ struct SubjectTouchUpSheet: View {
         }
     }
 
-    init(photo: CGImage, base: CGImage, strokes: [BrushStroke], onDone: @escaping ([BrushStroke]) -> Void) {
+    /// magic：魔术擦——先整张选上（已经整张选过就不再加），工具直接是「点选同色 · 擦掉」，点背景把它擦掉，剩下的就是贴纸
+    init(photo: CGImage, base: CGImage, strokes: [BrushStroke], magic: Bool = false, onDone: @escaping ([BrushStroke]) -> Void) {
         self.photo = photo
         self.base = base
         self.onDone = onDone
         photoImage = UIImage(cgImage: photo)
-        _strokes = State(initialValue: strokes)
+        _strokes = State(initialValue: magic && !strokes.contains(where: \.all) ? strokes + [.wholePhoto] : strokes)
+        if magic {
+            _tool = State(initialValue: .pick)
+            _erase = State(initialValue: true)
+        }
     }
 
     var body: some View {
@@ -85,6 +90,7 @@ struct SubjectTouchUpSheet: View {
                 }
 
                 HStack(spacing: 12) {
+                    smallButton("整张选上", icon: "rectangle.dashed") { commit(.wholePhoto) }
                     smallButton("撤销", icon: "arrow.uturn.backward") { undo() }
                         .disabled(strokes.isEmpty)
                     smallButton("全部重来", icon: "arrow.counterclockwise") { clear() }
@@ -108,7 +114,9 @@ struct SubjectTouchUpSheet: View {
 
     private var hintText: String {
         if tool == .pick {
-            return "点一下：把点到的那一整块同色、连在一起的区域" + (erase ? "去掉" : "补上") + "，比如字缝里的底色；被别的颜色隔开的地方不受影响。两根手指缩放、拖动照片"
+            return erase
+                ? "魔术擦：点背景，和点到的颜色相近、连成一片的都擦掉，剩下的就是贴纸（不够就先点「整张选上」）。被别的颜色隔开的地方不受影响；两根手指缩放、拖动照片"
+                : "点一下：把点到的那一整块同色、连在一起的区域补上；被别的颜色隔开的地方不受影响。两根手指缩放、拖动照片"
         }
         return snap ? "「贴边」开着：涂的时候盖过物体边一点，会按颜色收到物体边上，被轮廓围住的地方一起补上；两根手指缩放、拖动照片"
                     : "一根手指涂：「补上」把涂到的地方加进贴纸，「擦掉」去掉，涂到哪算哪；两根手指缩放、拖动照片"
