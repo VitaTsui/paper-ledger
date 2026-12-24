@@ -145,13 +145,26 @@ struct BrushStroke: Codable, Equatable {
     var points: [CGPoint]
     /// 贴边：按照片颜色把这一笔收到物体上（见 StrokeSnap）；关掉就是涂到哪算哪
     var snap: Bool = false
+    /// 点选同色：不是一笔，而是点了一下，把点到的那一整块同色、连在一起的区域补上 / 去掉（points 只有点的那个位置）
+    var fill: Bool = false
+    /// 整张：把整张照片都补上（擦掉时整张去掉），points 为空。魔术擦先整张选上，再点背景擦掉
+    var all: Bool = false
+    /// 只留这块：点了一下，只留下和点到的地方连在一起的那一块，其余的都去掉（points 只有点的那个位置）。
+    /// 几个东西粘在一起时，先用擦除沿分界线画一道分开，再点想要的那块
+    var keep: Bool = false
 
-    init(erase: Bool, width: Double, points: [CGPoint], snap: Bool = false) {
+    init(erase: Bool, width: Double, points: [CGPoint], snap: Bool = false, fill: Bool = false, all: Bool = false, keep: Bool = false) {
         self.erase = erase
         self.width = width
         self.points = points
         self.snap = snap
+        self.fill = fill
+        self.all = all
+        self.keep = keep
     }
+
+    /// 整张选上
+    static let wholePhoto = BrushStroke(erase: false, width: 0, points: [], all: true)
 
     /// 0.8.37 存的笔画没有 snap 字段，读出来按「涂到哪算哪」
     init(from decoder: Decoder) throws {
@@ -160,6 +173,9 @@ struct BrushStroke: Codable, Equatable {
         width = try c.decode(Double.self, forKey: .width)
         points = try c.decode([CGPoint].self, forKey: .points)
         snap = try c.decodeIfPresent(Bool.self, forKey: .snap) ?? false
+        fill = try c.decodeIfPresent(Bool.self, forKey: .fill) ?? false
+        all = try c.decodeIfPresent(Bool.self, forKey: .all) ?? false
+        keep = try c.decodeIfPresent(Bool.self, forKey: .keep) ?? false
     }
 
     /// 手指画的线会抖：每个点取前后 radius 个点的平均，首尾两点不动（线不会缩短）
@@ -302,15 +318,26 @@ enum SubjectLifter {
     /// 只画笔画、不修边：补上画白，擦掉画黑；圆头圆角，一个点就是一个圆。
     /// 「贴边」的笔画只改颜色和物体对得上的那部分。一笔一笔叠的结果和一次画完一样，涂抹页每涂一笔只画新的那笔
     static func painted(_ strokes: [BrushStroke], onto mask: CGImage, photo: CGImage) -> CGImage {
-        let strokes = strokes.filter { !$0.points.isEmpty }
+        let strokes = strokes.filter { !$0.points.isEmpty || $0.all }
         guard !strokes.isEmpty else { return mask }
         let w = mask.width, h = mask.height
         let size = CGSize(width: w, height: h)
         let ctx = grayContext(w, h)
         ctx.draw(mask, in: CGRect(origin: .zero, size: size))
-        let px = strokes.contains { $0.snap } && photo.width == w && photo.height == h ? StrokeSnap.Photo(photo) : nil
+        let px = strokes.contains { $0.snap || $0.fill } && photo.width == w && photo.height == h ? StrokeSnap.Photo(photo) : nil
         for s in strokes {
-            if s.snap, let px {
+            if s.all {
+                ctx.setFillColor(gray: s.erase ? 0 : 1, alpha: 1)
+                ctx.fill(CGRect(origin: .zero, size: size))
+            } else if s.keep {
+                guard let p = s.points.first, let data = ctx.data else { continue }
+                StrokeSnap.keepPiece(at: (x: Int(p.x * size.width), y: Int(p.y * size.height)),
+                                     mask: data.assumingMemoryBound(to: UInt8.self), bpr: ctx.bytesPerRow, width: w, height: h)
+            } else if s.fill {
+                guard let px, let p = s.points.first, let data = ctx.data else { continue }
+                StrokeSnap.fillRegion(erase: s.erase, at: (x: Int(p.x * size.width), y: Int(p.y * size.height)),
+                                      mask: data.assumingMemoryBound(to: UInt8.self), bpr: ctx.bytesPerRow, photo: px)
+            } else if s.snap, let px {
                 let lw = max(CGFloat(s.width) * size.width, 1)
                 let stroke = raster(s, size, extra: 0), ring = raster(s, size, extra: lw * 1.5)
                 let core = raster(s, size, extra: -lw * 0.7)   // 中心线：笔宽的 3 成
@@ -330,9 +357,9 @@ enum SubjectLifter {
 
     /// 涂过的地方修边（见 regularized），没涂过的地方保持系统给的边。
     /// 涂到哪算哪的笔画：起伏小于大约半个笔宽的都抹平，力度按最细的那笔算，细笔才不会被抹没。
-    /// 贴边的笔画边已经跟着照片走了，只去掉零星的单个像素、把锯齿边磨顺
+    /// 贴边的笔画边已经跟着照片走了，只去掉零星的单个像素、把锯齿边磨顺。点选同色的边就是照片里的边，不修
     static func finished(_ raw: CGImage, strokes: [BrushStroke]) -> CGImage {
-        let strokes = strokes.filter { !$0.points.isEmpty }
+        let strokes = strokes.filter { !$0.points.isEmpty && !$0.fill && !$0.keep }
         let size = CGSize(width: raw.width, height: raw.height)
         var out = raw
         for group in [strokes.filter { !$0.snap }, strokes.filter(\.snap)] where !group.isEmpty {
@@ -416,6 +443,18 @@ enum SubjectLifter {
         ctx.draw(image, in: full)
         guard let out = ctx.makeImage() else { return nil }
         return cropped ? out.cropping(to: box) : out
+    }
+
+    /// 遮罩上这一点（0...1，左上原点）是不是留在贴纸里
+    static func kept(_ mask: CGImage, at p: CGPoint) -> Bool {
+        let x = min(max(Int(p.x * CGFloat(mask.width)), 0), mask.width - 1)
+        let y = min(max(Int(p.y * CGFloat(mask.height)), 0), mask.height - 1)
+        guard let one = mask.cropping(to: CGRect(x: x, y: y, width: 1, height: 1)) else { return false }
+        var v: UInt8 = 0
+        let ctx = CGContext(data: &v, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 1,
+                            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+        ctx.draw(one, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return v >= 128
     }
 
     /// 遮罩里留下部分（灰度 > 8）的外框，像素坐标、左上原点；全黑返回 nil

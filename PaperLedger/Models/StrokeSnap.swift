@@ -63,6 +63,63 @@ enum StrokeSnap {
         for i in cand where chosen[i] { mask[(i / w) * bpr + i % w] = v }
     }
 
+    /// 点选同色时，和点到的颜色相差多少以内算同色（RGB 0...255 的距离）
+    static let fillTolerance: Float = 40
+
+    /// 点选同色：从点的位置出发，上下左右一格一格走过和点到的颜色相近的像素，整块补上（擦掉时去掉）。
+    /// 补上只走还没要的像素，擦掉只走现在要的像素。被别的颜色（比如字的白边）隔开的同色区域走不到，不受影响
+    static func fillRegion(erase: Bool, at p: (x: Int, y: Int), mask: UnsafeMutablePointer<UInt8>, bpr: Int, photo: Photo) {
+        let w = photo.width, h = photo.height
+        guard p.x >= 0, p.y >= 0, p.x < w, p.y < h else { return }
+        // 点到的颜色取周围 3×3 的平均，免得正好点在一个噪点上
+        var seed = SIMD3<Float>.zero, n: Float = 0
+        for y in max(0, p.y - 1)...min(h - 1, p.y + 1) {
+            for x in max(0, p.x - 1)...min(w - 1, p.x + 1) { seed += photo.color(y * w + x); n += 1 }
+        }
+        seed /= n
+        func walkable(_ x: Int, _ y: Int) -> Bool {
+            let on = mask[y * bpr + x] >= 128
+            return (erase ? on : !on) && simd_distance(photo.color(y * w + x), seed) < fillTolerance
+        }
+        guard walkable(p.x, p.y) else { return }
+        var seen = [Bool](repeating: false, count: w * h)
+        var queue = [p.y * w + p.x]
+        seen[queue[0]] = true
+        var head = 0
+        while head < queue.count {
+            let i = queue[head]; head += 1
+            let x = i % w, y = i / w
+            for (nx, ny) in [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)] where nx >= 0 && ny >= 0 && nx < w && ny < h {
+                let j = ny * w + nx
+                if !seen[j] && walkable(nx, ny) { seen[j] = true; queue.append(j) }
+            }
+        }
+        let v: UInt8 = erase ? 0 : 255
+        for i in queue { mask[(i / w) * bpr + i % w] = v }
+    }
+
+    /// 只留这块：从点的位置出发，上下左右走过遮罩里要的像素（灰度 ≥ 128），走到的就是这一块；其余全部去掉。
+    /// 这一块外面一两个像素的软边（灰度 < 128 的半透明过渡）跟着留下，边不会变硬。点在不要的地方时不动
+    static func keepPiece(at p: (x: Int, y: Int), mask: UnsafeMutablePointer<UInt8>, bpr: Int, width w: Int, height h: Int) {
+        guard p.x >= 0, p.y >= 0, p.x < w, p.y < h, mask[p.y * bpr + p.x] >= 128 else { return }
+        var piece = [Bool](repeating: false, count: w * h)
+        var queue = [p.y * w + p.x]
+        piece[queue[0]] = true
+        var head = 0
+        while head < queue.count {
+            let i = queue[head]; head += 1
+            let x = i % w, y = i / w
+            for (nx, ny) in [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)] where nx >= 0 && ny >= 0 && nx < w && ny < h {
+                let j = ny * w + nx
+                if !piece[j] && mask[ny * bpr + nx] >= 128 { piece[j] = true; queue.append(j) }
+            }
+        }
+        let near = dilate(piece, w, h, radius: 2)
+        for y in 0..<h {
+            for x in 0..<w where !near[y * w + x] { mask[y * bpr + x] = 0 }
+        }
+    }
+
     /// 颜色分布：RGB 各分 16 档，数完后和相邻的档一起平滑（颜色落在档边上不至于忽有忽无），再按总数归一
     struct Histogram {
         static let levels = 16
