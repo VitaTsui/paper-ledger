@@ -51,6 +51,7 @@ struct SubjectPickerView: View {
             _captionAlign = State(initialValue: CaptionAlign(rawValue: s.captionAlign) ?? .center)
             _crop = State(initialValue: Self.rect(s.crop))
             _strokes = State(initialValue: s.style == .cutout ? s.strokes : [])
+            _hollow = State(initialValue: s.style == .cutout && s.hollow)
         } else if let p = paperEditing {
             _caption = State(initialValue: p.caption)
             _captionAlign = State(initialValue: CaptionAlign(rawValue: p.captionAlign) ?? .center)
@@ -88,6 +89,8 @@ struct SubjectPickerView: View {
     /// 涂抹修补：系统找的主体缺了 / 多了，用手指补上、擦掉（坐标相对于 workPhoto）
     @State private var strokes: [BrushStroke] = []
     @State private var showTouchUp = false
+    /// 去底色：去掉主体里和照片底色连着的同色部分（字缝、镂空）。纯色底的图找到主体时自动打开
+    @State private var hollow = false
     /// 原图 / 拍立得：裁剪整张照片
     @State private var showPhotoCrop = false
     /// 这台设备根本不能抠主体（模拟器）：不给「主体」和框选
@@ -164,7 +167,7 @@ struct SubjectPickerView: View {
             .sheet(isPresented: $showTouchUp) {
                 if let analysis {
                     SubjectTouchUpSheet(photo: analysis.image,
-                                        base: (try? SubjectLifter.mask(analysis, instances: selected, strokes: [])) ??
+                                        base: (try? SubjectLifter.mask(analysis, instances: selected, strokes: [], hollow: hollow)) ??
                                             SubjectLifter.blankMask(analysis.image.width, analysis.image.height),
                                         strokes: strokes) { s in
                         guard s != strokes else { return }
@@ -254,6 +257,15 @@ struct SubjectPickerView: View {
                         showTouchUp = true
                     }
                     .accessibilityLabel("涂抹修补")
+                    if !selected.isEmpty {
+                        toolButton("去底色", icon: hollow ? "checkmark.circle.fill" : "circle", active: hollow) {
+                            hollow.toggle()
+                            crop = CropMath.full   // 主体的外框可能变了
+                            select(selected)
+                        }
+                        .accessibilityLabel("去底色")
+                        .accessibilityValue(hollow ? "开" : "关")
+                    }
                 }
             }
         } else if !isPaper, mode == .polaroid, photoArt != nil {
@@ -296,7 +308,7 @@ struct SubjectPickerView: View {
         guard let analysis else { return "" }
         return selected.isEmpty && strokes.isEmpty
             ? "找到 \(analysis.instances.count) 个主体，点照片里想要的那个（可多选）"
-            : "再点主体可以取消；缺了或多了一块，点「涂抹修补」补上、擦掉"
+            : "再点主体可以取消；字缝、镂空处带着底色就点「去底色」；缺了或多了一块，点「涂抹修补」补上、擦掉"
     }
 
     /// 白边宽度 + 成品小图（点开看大图、裁剪）
@@ -445,6 +457,13 @@ struct SubjectPickerView: View {
         case .success(let a):
             analysis = a
             strokes = keepStrokes
+            // 新做的贴纸：底色是一整片纯色（logo、截图）就默认去底色；编辑时用上次的选择
+            if editing?.style != .cutout {
+                hollow = await Task.detached {
+                    guard let m = try? SubjectLifter.mask(a, instances: a.instances, strokes: []) else { return false }
+                    return MaskHollow.suggested(mask: m, photo: StrokeSnap.Photo(a.image))
+                }.value
+            }
             let before = IndexSet((editing?.subjects ?? []).filter { a.instances.contains($0) })
             if !before.isEmpty {
                 select(before)                                   // 编辑：恢复上次选的主体和裁剪
@@ -481,7 +500,7 @@ struct SubjectPickerView: View {
     private func select(_ s: IndexSet) {
         selected = s
         if let analysis, !s.isEmpty || !strokes.isEmpty,
-           let mask = try? SubjectLifter.mask(analysis, instances: s, strokes: strokes),
+           let mask = try? SubjectLifter.mask(analysis, instances: s, strokes: strokes, hollow: hollow),
            let full = SubjectLifter.compose(analysis.image, mask: mask, cropped: false),
            let box = SubjectLifter.bounds(of: mask) {
             highlight = UIImage(cgImage: full)
@@ -547,6 +566,7 @@ struct SubjectPickerView: View {
         let bordered = style != .polaroid
         sticker.subjects = subjects
         sticker.strokes = style == .cutout ? strokes : []
+        sticker.hollow = style == .cutout && hollow
         sticker.region = style == .cutout ? regionArray : []
         sticker.cornerRaw = style == .cutout || corner == .none ? "" : corner.rawValue
         sticker.art = art.map(StickerBaker.png)

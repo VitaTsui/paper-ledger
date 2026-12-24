@@ -36,6 +36,8 @@ final class UserSticker {
     var cornerRaw: String = ""
     /// 抠图贴纸的涂抹修补（[BrushStroke] 的 JSON），坐标相对于 region 那块图；空 = 没修过
     var touchUps: Data?
+    /// 抠图贴纸去掉了和照片底色连着的同色部分（字缝、镂空，见 MaskHollow）
+    var hollow: Bool = false
 
     var strokes: [BrushStroke] {
         get { touchUps.flatMap { try? JSONDecoder().decode([BrushStroke].self, from: $0) } ?? [] }
@@ -275,14 +277,16 @@ enum SubjectLifter {
     // MARK: 遮罩：选中的主体 + 涂抹修补 → 抠出来的图
 
     /// 选中主体合起来的遮罩，再按顺序叠上涂抹的每一笔。一个主体都没选时从全黑开始（全靠涂）
-    static func mask(_ a: Analysis, instances: IndexSet, strokes: [BrushStroke]) throws -> CGImage {
-        let base = instances.isEmpty ? blankMask(a.image.width, a.image.height) : try a.maskFor(instances)
+    static func mask(_ a: Analysis, instances: IndexSet, strokes: [BrushStroke], hollow: Bool = false) throws -> CGImage {
+        var base = instances.isEmpty ? blankMask(a.image.width, a.image.height) : try a.maskFor(instances)
+        // 去底色在涂抹之前：去多了还能用涂抹补回来
+        if hollow && !instances.isEmpty { base = MaskHollow.apply(to: base, photo: StrokeSnap.Photo(a.image)) }
         return applying(strokes, to: base, photo: a.image)
     }
 
     /// 选中主体抠出来的图（透明背景）。cropped 为 false 时保持原图大小，用于在照片上高亮；什么都没留下时抛 noSubject
-    static func cutout(_ a: Analysis, instances: IndexSet, strokes: [BrushStroke] = [], cropped: Bool) throws -> CGImage {
-        guard let art = compose(a.image, mask: try mask(a, instances: instances, strokes: strokes), cropped: cropped)
+    static func cutout(_ a: Analysis, instances: IndexSet, strokes: [BrushStroke] = [], hollow: Bool = false, cropped: Bool) throws -> CGImage {
+        guard let art = compose(a.image, mask: try mask(a, instances: instances, strokes: strokes, hollow: hollow), cropped: cropped)
         else { throw LiftError.noSubject }
         return art
     }
@@ -647,12 +651,12 @@ enum UserStickerArtBackfill {
             .filter { $0.art == nil && $0.source != nil && !$0.subjects.isEmpty }
         for st in todo {
             guard let data = st.source else { continue }
-            let subjects = IndexSet(st.subjects), crop = st.crop, region = st.region, strokes = st.strokes
+            let subjects = IndexSet(st.subjects), crop = st.crop, region = st.region, strokes = st.strokes, hollow = st.hollow
             let png: Data? = await Task.detached {
                 guard let full = UIImage(data: data),
                       let a = try? SubjectLifter.analyze(SubjectLifter.region(full, region)),
                       let art = try? SubjectLifter.cutout(a, instances: subjects.intersection(a.instances),
-                                                         strokes: strokes, cropped: true)
+                                                         strokes: strokes, hollow: hollow, cropped: true)
                 else { return nil }
                 let r = crop.count == 4 ? CGRect(x: crop[0], y: crop[1], width: crop[2], height: crop[3]) : CropMath.full
                 return StickerBaker.png(StickerBaker.crop(art, r))

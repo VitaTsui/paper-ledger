@@ -20,7 +20,7 @@ enum StrokeSnap {
                 ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
             }
         }
-        fileprivate func color(_ i: Int) -> SIMD3<Float> {
+        func color(_ i: Int) -> SIMD3<Float> {
             SIMD3(Float(rgba[i * 4]), Float(rgba[i * 4 + 1]), Float(rgba[i * 4 + 2]))
         }
     }
