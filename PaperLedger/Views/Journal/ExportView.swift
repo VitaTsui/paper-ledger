@@ -798,11 +798,11 @@ struct DateMarkHandle: View {
             Color.clear
                 .contentShape(Rectangle())
                 .gesture(MagnifyGesture()
-                    .updating($pinch) { v, s, _ in s = v.magnification }
-                    .onEnded { v in mark.scale = DateMark.clamp(mark.scale * v.magnification) }
+                    .updating($pinch) { v, s, _ in s = GestureReading.magnification(v.magnification) }
+                    .onEnded { v in mark.scale = DateMark.clamp(mark.scale * GestureReading.magnification(v.magnification)) }
                     .simultaneously(with: RotateGesture()
-                        .updating($twist) { v, s, _ in s = v.rotation }
-                        .onEnded { v in mark.rotation = AngleMath.normalized(mark.rotation + v.rotation.degrees) }))
+                        .updating($twist) { v, s, _ in s = GestureReading.rotation(v.rotation) }
+                        .onEnded { v in mark.rotation = AngleMath.normalized(mark.rotation + GestureReading.rotation(v.rotation).degrees) }))
 
             DateMarkView(day: day, mark: DateMark(scale: 1), style: style)
                 .onGeometryChange(for: CGSize.self) { $0.size } action: { contentSize = $0 }
