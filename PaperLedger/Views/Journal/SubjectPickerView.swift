@@ -85,11 +85,9 @@ struct SubjectPickerView: View {
     /// 抠主体用的照片：整张，或框选的那一块
     @State private var workPhoto: UIImage?
     @State private var showRegion = false
-    /// 涂抹修补：系统找的主体缺了 / 多了，用手指补上、擦掉（坐标相对于 workPhoto）
+    /// 编辑主体：系统找的主体缺了 / 多了，魔术擦、擦除、恢复（坐标相对于 workPhoto）
     @State private var strokes: [BrushStroke] = []
     @State private var showTouchUp = false
-    /// 涂抹修补页以魔术擦打开（整张选上，点背景擦掉）
-    @State private var touchUpMagic = false
     /// 原图 / 拍立得：裁剪整张照片
     @State private var showPhotoCrop = false
     /// 这台设备根本不能抠主体（模拟器）：不给「主体」和框选
@@ -168,7 +166,7 @@ struct SubjectPickerView: View {
                     SubjectTouchUpSheet(photo: analysis.image,
                                         base: (try? SubjectLifter.mask(analysis, instances: selected, strokes: [])) ??
                                             SubjectLifter.blankMask(analysis.image.width, analysis.image.height),
-                                        strokes: strokes, magic: touchUpMagic) { s in
+                                        strokes: strokes) { s in
                         guard s != strokes else { return }
                         strokes = s
                         crop = CropMath.full   // 主体的外框变了，原来的裁剪框对不上了
@@ -252,16 +250,10 @@ struct SubjectPickerView: View {
             HStack(spacing: 10) {
                 toolButton(CropMath.isFull(region) ? "框选范围" : "重新框选", icon: "crop", active: !CropMath.isFull(region)) { showRegion = true }
                 if analysis != nil {
-                    toolButton(strokes.isEmpty ? "涂抹修补" : "已修补", icon: "paintbrush.pointed", active: !strokes.isEmpty) {
-                        touchUpMagic = false
+                    toolButton(strokes.isEmpty ? "编辑主体" : "已编辑", icon: "wand.and.stars", active: !strokes.isEmpty) {
                         showTouchUp = true
                     }
-                    .accessibilityLabel("涂抹修补")
-                    toolButton("魔术擦", icon: "wand.and.stars", active: strokes.contains(where: \.all)) {
-                        touchUpMagic = true
-                        showTouchUp = true
-                    }
-                    .accessibilityLabel("魔术擦")
+                    .accessibilityLabel("编辑主体")
                 }
             }
         } else if !isPaper, mode == .polaroid, photoArt != nil {
@@ -295,16 +287,16 @@ struct SubjectPickerView: View {
         if let error {
             if liftUnsupported { return error + (isPaper ? "。可以用原图或明信片" : "。可以换成「原图」或「拍立得」") }
             // 找不到主体：多半是图里东西太多（几十个一样显眼的，系统分不出哪个是主体）
-            if subjectArt != nil { return "已用涂抹修补涂出主体；点右边的小图看大图、裁剪" }
+            if subjectArt != nil { return "已用「编辑主体」做出主体；点右边的小图看大图、裁剪" }
             return CropMath.isFull(region)
-                ? "没找到明显的主体。图里东西很多时，点「框选范围」框出想要的一小块再找，或用「魔术擦」点掉背景、「涂抹修补」自己涂出来"
-                : "这块里也没找到主体，框小一点试试（一次框 1～4 个最准），或用「涂抹修补」自己涂出来"
+                ? "没找到明显的主体。图里东西很多时，点「框选范围」框出想要的一小块再找，或点「编辑主体」从整张开始擦掉背景"
+                : "这块里也没找到主体，框小一点试试（一次框 1～4 个最准），或点「编辑主体」从整张开始擦掉背景"
         }
         if working { return "正在找照片里的主体…" }
         guard let analysis else { return "" }
         return selected.isEmpty && strokes.isEmpty
             ? "找到 \(analysis.instances.count) 个主体，点照片里想要的那个（可多选）"
-            : "再点主体可以取消；缺了或多了一块，点「涂抹修补」补上、擦掉；底色是纯色的图（比如 logo），用「魔术擦」点掉背景"
+            : "再点主体可以取消；缺了或多了一块，点「编辑主体」擦掉、补回"
     }
 
     /// 白边宽度 + 成品小图（点开看大图、裁剪）
@@ -485,7 +477,7 @@ struct SubjectPickerView: View {
         select(s)
     }
 
-    /// 选中的主体（加上涂抹修补）在照片上亮起来，其余部分压暗
+    /// 选中的主体（加上编辑主体里的修改）在照片上亮起来，其余部分压暗
     private func select(_ s: IndexSet) {
         selected = s
         if let analysis, !s.isEmpty || !strokes.isEmpty,

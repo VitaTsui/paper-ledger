@@ -436,6 +436,18 @@ enum SubjectLifter {
         return cropped ? out.cropping(to: box) : out
     }
 
+    /// 遮罩上这一点（0...1，左上原点）是不是留在贴纸里
+    static func kept(_ mask: CGImage, at p: CGPoint) -> Bool {
+        let x = min(max(Int(p.x * CGFloat(mask.width)), 0), mask.width - 1)
+        let y = min(max(Int(p.y * CGFloat(mask.height)), 0), mask.height - 1)
+        guard let one = mask.cropping(to: CGRect(x: x, y: y, width: 1, height: 1)) else { return false }
+        var v: UInt8 = 0
+        let ctx = CGContext(data: &v, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 1,
+                            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+        ctx.draw(one, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return v >= 128
+    }
+
     /// 遮罩里留下部分（灰度 > 8）的外框，像素坐标、左上原点；全黑返回 nil
     static func bounds(of mask: CGImage) -> CGRect? {
         let w = mask.width, h = mask.height
