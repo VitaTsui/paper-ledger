@@ -11,11 +11,14 @@ struct SubjectTouchUpSheet: View {
     @State private var strokes: [BrushStroke]
     @State private var erase = false
     @State private var brush: BrushSize = .medium
+    /// 贴边：按照片颜色把笔画收到物体上，默认开
+    @State private var snap = true
+    /// base 叠上所有笔画、还没修边的遮罩；每涂一笔只在它上面画新的那笔
+    @State private var painted: CGImage?
     /// 正在涂的这一笔（画布坐标）
     @State private var current: [CGPoint] = []
     @State private var drawing = false
     /// base 叠上所有笔画后的遮罩，和按它抠出的图（原图大小、透明背景）
-    @State private var mask: CGImage?
     @State private var lit: UIImage?
     @State private var view = PanZoom()
     @State private var pinchStart: PanZoom?
@@ -55,7 +58,8 @@ struct SubjectTouchUpSheet: View {
                     .background(PaperView(kind: .dot))
                     .clipShape(RoundedRectangle(cornerRadius: 12))
 
-                Text("一根手指涂：「补上」把涂到的地方加进贴纸，「擦掉」去掉；两根手指缩放、拖动照片")
+                Text(snap ? "「贴边」开着：涂的时候盖过物体边一点，会按颜色收到物体边上，被轮廓围住的地方一起补上；两根手指缩放、拖动照片"
+                          : "一根手指涂：「补上」把涂到的地方加进贴纸，「擦掉」去掉，涂到哪算哪；两根手指缩放、拖动照片")
                     .font(Theme.hand(13)).foregroundStyle(Theme.inkSoft)
                     .multilineTextAlignment(.center)
 
@@ -70,6 +74,15 @@ struct SubjectTouchUpSheet: View {
                 }
 
                 HStack(spacing: 12) {
+                    Button { snap.toggle() } label: {
+                        Label("贴边", systemImage: snap ? "checkmark.circle.fill" : "circle")
+                            .font(Theme.hand(14)).foregroundStyle(snap ? Theme.paper : Theme.ink)
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .background(snap ? Theme.accent : Theme.paper, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("snapToggle")
+                    .accessibilityValue(snap ? "开" : "关")
                     smallButton("撤销", icon: "arrow.uturn.backward") { undo() }
                         .disabled(strokes.isEmpty)
                     smallButton("全部重来", icon: "arrow.counterclockwise") { clear() }
@@ -149,7 +162,8 @@ struct SubjectTouchUpSheet: View {
         case .ended:
             if drawing, !current.isEmpty, r.width > 0, r.height > 0 {
                 commit(BrushStroke(erase: erase, width: Double(brush.points / r.width),
-                                   points: current.map { CGPoint(x: ($0.x - r.minX) / r.width, y: ($0.y - r.minY) / r.height) }))
+                                   points: BrushStroke.smoothed(current).map { CGPoint(x: ($0.x - r.minX) / r.width, y: ($0.y - r.minY) / r.height) },
+                                   snap: snap))
             }
             drawing = false
             current = []
@@ -161,9 +175,7 @@ struct SubjectTouchUpSheet: View {
 
     private func commit(_ s: BrushStroke) {
         strokes.append(s)
-        let m = SubjectLifter.applying([s], to: mask ?? base)
-        mask = m
-        lit = SubjectLifter.compose(photo, mask: m, cropped: false).map(UIImage.init(cgImage:))
+        show(SubjectLifter.painted([s], onto: painted ?? base, photo: photo))
     }
 
     private func undo() {
@@ -177,8 +189,13 @@ struct SubjectTouchUpSheet: View {
     }
 
     private func rebuild() {
-        let m = SubjectLifter.applying(strokes, to: base)
-        mask = m
+        show(SubjectLifter.painted(strokes, onto: base, photo: photo))
+    }
+
+    /// 修边是看整片涂过的地方一起修的，所以每次都对全部笔画修一遍
+    private func show(_ raw: CGImage) {
+        painted = raw
+        let m = SubjectLifter.finished(raw, strokes: strokes)
         lit = SubjectLifter.compose(photo, mask: m, cropped: false).map(UIImage.init(cgImage:))
     }
 
@@ -206,6 +223,7 @@ private struct StrokeShape: Shape {
 
     func path(in rect: CGRect) -> Path {
         guard let first = points.first else { return Path() }
+        let points = BrushStroke.smoothed(points)
         if points.count == 1 {
             return Path(ellipseIn: CGRect(x: first.x - width / 2, y: first.y - width / 2, width: width, height: width))
         }

@@ -30,6 +30,11 @@ final class SubjectTouchUpTests: XCTestCase {
         let canvas = app.otherElements["touchUpCanvas"]
         XCTAssertTrue(canvas.waitForExistence(timeout: 3))
         XCTAssertEqual(canvas.value as? String, "0笔")
+        // 模拟器相册里的照片不固定，按颜色贴边结果不好断言：关掉贴边，涂到哪算哪
+        let snap = app.buttons["snapToggle"]
+        XCTAssertEqual(snap.value as? String, "开", "贴边默认开")
+        snap.tap()
+        XCTAssertEqual(snap.value as? String, "关")
         // 两个方块中间（x 0.44~0.56 是空的）从上往下涂
         let a = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
         a.press(forDuration: 0.05, thenDragTo: canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6)))

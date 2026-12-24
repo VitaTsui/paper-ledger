@@ -143,6 +143,38 @@ struct BrushStroke: Codable, Equatable {
     var erase: Bool
     var width: Double
     var points: [CGPoint]
+    /// 贴边：按照片颜色把这一笔收到物体上（见 StrokeSnap）；关掉就是涂到哪算哪
+    var snap: Bool = false
+
+    init(erase: Bool, width: Double, points: [CGPoint], snap: Bool = false) {
+        self.erase = erase
+        self.width = width
+        self.points = points
+        self.snap = snap
+    }
+
+    /// 0.8.37 存的笔画没有 snap 字段，读出来按「涂到哪算哪」
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        erase = try c.decode(Bool.self, forKey: .erase)
+        width = try c.decode(Double.self, forKey: .width)
+        points = try c.decode([CGPoint].self, forKey: .points)
+        snap = try c.decodeIfPresent(Bool.self, forKey: .snap) ?? false
+    }
+
+    /// 手指画的线会抖：每个点取前后 radius 个点的平均，首尾两点不动（线不会缩短）
+    static func smoothed(_ pts: [CGPoint], radius: Int = 4) -> [CGPoint] {
+        guard pts.count > 2, radius > 0 else { return pts }
+        var out = pts
+        for i in 1..<(pts.count - 1) {
+            let k = min(radius, i, pts.count - 1 - i)
+            var x: CGFloat = 0, y: CGFloat = 0
+            for j in (i - k)...(i + k) { x += pts[j].x; y += pts[j].y }
+            let n = CGFloat(2 * k + 1)
+            out[i] = CGPoint(x: x / n, y: y / n)
+        }
+        return out
+    }
 }
 
 enum SubjectLifter {
@@ -245,7 +277,7 @@ enum SubjectLifter {
     /// 选中主体合起来的遮罩，再按顺序叠上涂抹的每一笔。一个主体都没选时从全黑开始（全靠涂）
     static func mask(_ a: Analysis, instances: IndexSet, strokes: [BrushStroke]) throws -> CGImage {
         let base = instances.isEmpty ? blankMask(a.image.width, a.image.height) : try a.maskFor(instances)
-        return applying(strokes, to: base)
+        return applying(strokes, to: base, photo: a.image)
     }
 
     /// 选中主体抠出来的图（透明背景）。cropped 为 false 时保持原图大小，用于在照片上高亮；什么都没留下时抛 noSubject
@@ -262,31 +294,114 @@ enum SubjectLifter {
         return ctx.makeImage()!
     }
 
-    /// 在遮罩上画涂抹的笔画：补上画白，擦掉画黑；圆头圆角，一个点就是一个圆
-    static func applying(_ strokes: [BrushStroke], to mask: CGImage) -> CGImage {
+    /// 在遮罩上按顺序画涂抹的笔画（painted），再把涂过的地方的边修整齐（finished）。photo 是和遮罩一样大的照片，「贴边」的笔画按它的颜色收边
+    static func applying(_ strokes: [BrushStroke], to mask: CGImage, photo: CGImage) -> CGImage {
+        finished(painted(strokes, onto: mask, photo: photo), strokes: strokes)
+    }
+
+    /// 只画笔画、不修边：补上画白，擦掉画黑；圆头圆角，一个点就是一个圆。
+    /// 「贴边」的笔画只改颜色和物体对得上的那部分。一笔一笔叠的结果和一次画完一样，涂抹页每涂一笔只画新的那笔
+    static func painted(_ strokes: [BrushStroke], onto mask: CGImage, photo: CGImage) -> CGImage {
+        let strokes = strokes.filter { !$0.points.isEmpty }
         guard !strokes.isEmpty else { return mask }
-        let w = CGFloat(mask.width), h = CGFloat(mask.height)
-        let ctx = grayContext(mask.width, mask.height)
-        ctx.draw(mask, in: CGRect(x: 0, y: 0, width: w, height: h))
-        // 笔画坐标是左上原点
-        ctx.translateBy(x: 0, y: h)
-        ctx.scaleBy(x: 1, y: -1)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-        for s in strokes where !s.points.isEmpty {
-            let lw = max(CGFloat(s.width) * w, 1)
-            let pts = s.points.map { CGPoint(x: $0.x * w, y: $0.y * h) }
-            ctx.setStrokeColor(gray: s.erase ? 0 : 1, alpha: 1)
-            ctx.setFillColor(gray: s.erase ? 0 : 1, alpha: 1)
-            if pts.count == 1 {
-                ctx.fillEllipse(in: CGRect(x: pts[0].x - lw / 2, y: pts[0].y - lw / 2, width: lw, height: lw))
+        let w = mask.width, h = mask.height
+        let size = CGSize(width: w, height: h)
+        let ctx = grayContext(w, h)
+        ctx.draw(mask, in: CGRect(origin: .zero, size: size))
+        let px = strokes.contains { $0.snap } && photo.width == w && photo.height == h ? StrokeSnap.Photo(photo) : nil
+        for s in strokes {
+            if s.snap, let px {
+                let lw = max(CGFloat(s.width) * size.width, 1)
+                let stroke = raster(s, size, extra: 0), ring = raster(s, size, extra: lw * 1.5)
+                let core = raster(s, size, extra: -lw * 0.7)   // 中心线：笔宽的 3 成
+                let pad = lw * 1.25 + 2
+                let xs = s.points.map { $0.x * size.width }, ys = s.points.map { $0.y * size.height }
+                let bbox = (x0: max(0, Int(xs.min()! - pad)), y0: max(0, Int(ys.min()! - pad)),
+                            x1: min(w - 1, Int(xs.max()! + pad)), y1: min(h - 1, Int(ys.max()! + pad)))
+                guard bbox.x0 <= bbox.x1, bbox.y0 <= bbox.y1, let data = ctx.data else { continue }
+                StrokeSnap.apply(erase: s.erase, lineWidth: lw, mask: data.assumingMemoryBound(to: UInt8.self), bpr: ctx.bytesPerRow,
+                                 stroke: stroke, core: core, ring: ring, bbox: bbox, photo: px)
             } else {
-                ctx.setLineWidth(lw)
-                ctx.addLines(between: pts)
-                ctx.strokePath()
+                draw(s, in: ctx, size: size, gray: s.erase ? 0 : 1, extra: 0)
             }
         }
         return ctx.makeImage()!
+    }
+
+    /// 涂过的地方修边（见 regularized），没涂过的地方保持系统给的边。
+    /// 涂到哪算哪的笔画：起伏小于大约半个笔宽的都抹平，力度按最细的那笔算，细笔才不会被抹没。
+    /// 贴边的笔画边已经跟着照片走了，只去掉零星的单个像素、把锯齿边磨顺
+    static func finished(_ raw: CGImage, strokes: [BrushStroke]) -> CGImage {
+        let strokes = strokes.filter { !$0.points.isEmpty }
+        let size = CGSize(width: raw.width, height: raw.height)
+        var out = raw
+        for group in [strokes.filter { !$0.snap }, strokes.filter(\.snap)] where !group.isEmpty {
+            let sigma = group[0].snap ? 1 : max(group.map { max(CGFloat($0.width) * size.width, 1) }.min()! * 0.35, 1)
+            // 修边只动笔画附近（笔画外扩 2σ）
+            let area = grayContext(raw.width, raw.height)
+            area.setFillColor(gray: 0, alpha: 1)
+            area.fill(CGRect(origin: .zero, size: size))
+            for s in group { draw(s, in: area, size: size, gray: 1, extra: sigma * 4) }
+            out = regularized(out, sigma: sigma, area: area.makeImage()!) ?? out
+        }
+        return out
+    }
+
+    /// 一笔单独画成灰度像素（行宽 = 图宽，第 0 行是顶边），extra 是额外加粗的像素
+    private static func raster(_ s: BrushStroke, _ size: CGSize, extra: CGFloat) -> [UInt8] {
+        let w = Int(size.width), h = Int(size.height)
+        var buf = [UInt8](repeating: 0, count: w * h)
+        buf.withUnsafeMutableBytes { b in
+            let ctx = CGContext(data: b.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+            draw(s, in: ctx, size: size, gray: 1, extra: extra)
+        }
+        return buf
+    }
+
+    /// 一笔画进灰度上下文；笔画坐标是左上原点，extra 是额外加粗的像素
+    private static func draw(_ s: BrushStroke, in ctx: CGContext, size: CGSize, gray: CGFloat, extra: CGFloat) {
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        ctx.translateBy(x: 0, y: size.height)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        ctx.setStrokeColor(gray: gray, alpha: 1)
+        ctx.setFillColor(gray: gray, alpha: 1)
+        let lw = max(max(CGFloat(s.width) * size.width, 1) + extra, 1)
+        let pts = s.points.map { CGPoint(x: $0.x * size.width, y: $0.y * size.height) }
+        if pts.count == 1 {
+            ctx.fillEllipse(in: CGRect(x: pts[0].x - lw / 2, y: pts[0].y - lw / 2, width: lw, height: lw))
+        } else {
+            ctx.setLineWidth(lw)
+            ctx.addLines(between: pts)
+            ctx.strokePath()
+        }
+    }
+
+    private static let maskContext = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull()])
+
+    /// 手涂的边坑坑洼洼：几笔之间的缺口、笔画和主体边接不齐的台阶、圆头留下的一串弧。
+    /// 先模糊再收紧成边：小起伏被抹平、凹口和笔画间的小洞被填上，边变成顺滑的曲线。
+    /// 只在 area（笔画附近）里用修圆的结果，其余地方原样
+    private static func regularized(_ mask: CGImage, sigma: CGFloat, area: CGImage) -> CGImage? {
+        let m = CIImage(cgImage: mask)
+        // 收紧成边：k 越大边越硬（24 时软边约 1 像素，不出锯齿）；按 45% 收，略偏向填上笔画之间的小洞
+        let k: CGFloat = 24, cut: CGFloat = 0.45
+        let smooth = m.clampedToExtent()
+            .applyingGaussianBlur(sigma: sigma)
+            .applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: k, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: k, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: k, w: 0),
+                "inputBiasVector": CIVector(x: 0.5 - k * cut, y: 0.5 - k * cut, z: 0.5 - k * cut, w: 0),
+            ])
+            .applyingFilter("CIColorClamp", parameters: [:])
+            .cropped(to: m.extent)
+        let near = CIImage(cgImage: area).clampedToExtent().applyingGaussianBlur(sigma: sigma).cropped(to: m.extent)
+        let out = smooth.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: m, kCIInputMaskImageKey: near])
+        return maskContext.createCGImage(out, from: m.extent, format: .L8, colorSpace: CGColorSpaceCreateDeviceGray())
     }
 
     /// 按遮罩把图抠出来（遮罩的灰度就是透明度）；cropped 时裁到留下部分的外框。遮罩全黑返回 nil
