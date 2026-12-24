@@ -53,9 +53,17 @@ enum LunarDay {
     }
 }
 
+/// 日历版面顶上的一条：账期标题 + 每列是周几
+struct CalendarHeader: Equatable {
+    var title: String
+    var weekdays: [String]
+}
+
 /// 拼好的版面：哪一格放哪一天，每页的日期印在哪
 struct ExportLayout: Equatable {
     var pages: [ExportCell: Date]
+    /// 日历版面才有：整张图顶上多一条标题和周几
+    var header: CalendarHeader?
     /// 每页都印上自己的日期；默认不印，要的时候点「印日期」打开
     var showDates = false
     /// 日期后面带不带「周几」、农历日
@@ -80,12 +88,34 @@ struct ExportLayout: Equatable {
         Set(pages.keys.flatMap(\.neighbors)).subtracting(pages.keys).sorted()
     }
 
+    /// 顶上标题条的高度：按一页的宽度算，导出图和面板里的缩略图比例一致
+    func headerHeight(page: CGSize) -> CGFloat { header == nil ? 0 : (page.width * 0.42).rounded() }
+
     /// 某一格在整张图里的左上角
     func origin(_ c: ExportCell, page: CGSize) -> CGPoint {
-        CGPoint(x: CGFloat(c.col - minCol) * page.width, y: CGFloat(c.row - minRow) * page.height)
+        CGPoint(x: CGFloat(c.col - minCol) * page.width,
+                y: headerHeight(page: page) + CGFloat(c.row - minRow) * page.height)
     }
     func size(page: CGSize) -> CGSize {
-        CGSize(width: CGFloat(cols) * page.width, height: CGFloat(rows) * page.height)
+        CGSize(width: CGFloat(cols) * page.width, height: headerHeight(page: page) + CGFloat(rows) * page.height)
+    }
+
+    /// 日历版面：账期里的每一天放在日历上对应的位置——7 列是周几（按系统设置的一周第一天），
+    /// 一行一周；账期前后凑不满一周的格子空着
+    static func calendar(_ p: Period, firstWeekday: Int = Calendar.current.firstWeekday) -> ExportLayout {
+        let cal = Calendar.current
+        let lead = (cal.component(.weekday, from: p.start) - firstWeekday + 7) % 7
+        var pages: [ExportCell: Date] = [:]
+        var day = p.start.startOfDay, n = lead
+        while day < p.end {
+            pages[ExportCell(col: n % 7, row: n / 7)] = day
+            day = day.adding(days: 1)
+            n += 1
+        }
+        let names = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+        let first = firstWeekday - 1
+        let title = p.subtitle.map { "\($0)  \(p.title)" } ?? p.title
+        return ExportLayout(pages: pages, header: CalendarHeader(title: title, weekdays: Array(names[first...] + names[..<first])))
     }
 }
 
@@ -106,7 +136,16 @@ enum PageExport {
         return r.uiImage
     }
 
+    /// 写成临时 PNG，给「分享」「存到相册」用
+    static func writePNG(_ image: UIImage, name: String) -> URL? {
+        guard let data = image.pngData() else { return nil }
+        let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(name + ".png")
+        do { try data.write(to: url, options: .atomic) } catch { return nil }
+        return url
+    }
+
     static func fileName(_ layout: ExportLayout) -> String {
+        if let h = layout.header { return "纸上账本 \(h.title) 日历" }
         let days = layout.cells.compactMap { layout.pages[$0] }
         guard let f = days.first else { return "纸上账本" }
         return days.count == 1 ? "纸上账本 \(Fmt.string(f, "yyyy-MM-dd"))"
@@ -125,6 +164,10 @@ struct ExportCollage: View {
         let total = layout.size(page: page)
         ZStack(alignment: .topLeading) {
             Theme.desk
+            if let h = layout.header {
+                CalendarHeaderView(header: h, page: page)
+                    .frame(width: total.width, height: layout.headerHeight(page: page))
+            }
             ForEach(layout.cells, id: \.self) { c in
                 ExportPaper(day: layout.pages[c]!)
                     .frame(width: page.width, height: page.height).clipped()
@@ -157,6 +200,27 @@ struct ExportCollage: View {
         }
         .frame(width: total.width, height: total.height, alignment: .topLeading)
         .clipped()
+    }
+}
+
+/// 日历顶上的标题条：大字账期标题，下面每一列对着这一列的周几
+struct CalendarHeaderView: View {
+    let header: CalendarHeader
+    let page: CGSize
+
+    var body: some View {
+        VStack(spacing: page.width * 0.03) {
+            Text(header.title).font(Theme.handBold(page.width * 0.17)).foregroundStyle(Theme.ink)
+                .lineLimit(1).minimumScaleFactor(0.5)
+            HStack(spacing: 0) {
+                ForEach(Array(header.weekdays.enumerated()), id: \.offset) { _, w in
+                    Text(w).font(Theme.hand(page.width * 0.09)).foregroundStyle(Theme.inkSoft)
+                        .frame(width: page.width)
+                }
+            }
+        }
+        .padding(.bottom, page.width * 0.03)
+        .frame(maxHeight: .infinity, alignment: .bottom)
     }
 }
 
@@ -229,14 +293,24 @@ struct ExportItems: View {
 
 // MARK: - 导出面板
 
-/// 一开始只有当前这页，直接导出就是单页；点四周的「+」在上下左右拼别的日期，点某一页换日期或移除
+/// 两种版面：
+/// - 自由拼：一开始只有当前这页，直接导出就是单页；点四周的「+」在上下左右拼别的日期，点某一页换日期或移除
+/// - 日历：一个账期里每天一页，按日历的位置排好（7 列是周几，一行一周），顶上印账期标题和周几
 struct ExportSheet: View {
+    enum Mode: Hashable, CaseIterable {
+        case free, calendar
+        var title: String { self == .free ? "自由拼" : "日历" }
+    }
+
     let day: Date
     /// 屏幕上一页纸的大小：导出按它排版，元素的位置比例和屏幕上一模一样
     let page: CGSize
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
-    @State private var layout: ExportLayout
+    @State private var mode = Mode.free
+    @State private var free: ExportLayout
+    @State private var cal: ExportLayout
+    @State private var calPeriod: Period
     /// 选日期：加到这一格 / 换这一格
     @State private var picking: ExportCell?
     @State private var acting: ExportCell?
@@ -244,21 +318,34 @@ struct ExportSheet: View {
     @State private var image: UIImage?
     @State private var file: URL?
     /// 存相册的结果，浮在面板中间显示一会儿
-    @State private var toast: Toast?
+    @State private var toast: ExportToast?
     @State private var editingMark: ExportCell?
     @State private var zooming = false
-
-    struct Toast: Equatable { let ok: Bool; let text: String; var id = UUID() }
 
     init(day: Date, page: CGSize) {
         self.day = day
         self.page = page
-        _layout = State(initialValue: ExportLayout(pages: [ExportCell(col: 0, row: 0): day.startOfDay]))
+        _free = State(initialValue: ExportLayout(pages: [ExportCell(col: 0, row: 0): day.startOfDay]))
+        let p = Period.containing(day)
+        _calPeriod = State(initialValue: p)
+        _cal = State(initialValue: .calendar(p))
     }
+
+    /// 当前模式的版面；两种模式各留各的，来回切不丢
+    private var layout: ExportLayout {
+        get { mode == .free ? free : cal }
+        nonmutating set { if mode == .free { free = newValue } else { cal = newValue } }
+    }
+    private var layoutBinding: Binding<ExportLayout> { Binding(get: { layout }, set: { layout = $0 }) }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
+                PaperSegmented(selection: $mode, title: \.title)
+                    .padding(.horizontal, 16)
+                if mode == .calendar {
+                    PeriodSwitcher(period: $calPeriod).padding(.horizontal, 12)
+                }
                 HStack(spacing: 10) {
                     Button { layout.showDates.toggle() } label: {
                         HStack(spacing: 4) {
@@ -273,8 +360,8 @@ struct ExportSheet: View {
                     .accessibilityLabel("印日期")
                     .accessibilityValue(layout.showDates ? "开" : "关")
                     if layout.showDates {
-                        toggleChip("周几", $layout.dateStyle.weekday)
-                        toggleChip("农历", $layout.dateStyle.lunar)
+                        toggleChip("周几", layoutBinding.dateStyle.weekday)
+                        toggleChip("农历", layoutBinding.dateStyle.lunar)
                     }
                     Spacer(minLength: 0)
                     Button { zooming = true } label: {
@@ -291,35 +378,13 @@ struct ExportSheet: View {
                 }
                 .foregroundStyle(Theme.ink)
                 .padding(.horizontal, 16)
-                Text(layout.showDates ? "点 + 在上下左右拼一页；点页面换日期、调日期位置或移除"
-                                      : "点 + 在上下左右拼一页；点页面换日期或移除")
+                Text(hint)
                     .font(Theme.hand(12)).foregroundStyle(Theme.inkSoft)
                 board
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .padding(.horizontal, 12)
 
-                HStack(spacing: 12) {
-                    Button(action: saveToAlbum) {
-                        Label { Text("存到相册") } icon: { DoodleIcon(.photo, size: 18) }
-                            .font(Theme.hand(15))
-                            .frame(maxWidth: .infinity).padding(.vertical, 12)
-                            .background(Theme.paper, in: Capsule())
-                    }
-                    .disabled(file == nil)
-                    if let file, let image {
-                        ShareLink(item: file, preview: SharePreview(file.deletingPathExtension().lastPathComponent,
-                                                                    image: Image(uiImage: image))) {
-                            Label { Text("分享") } icon: { DoodleIcon(.export, size: 18) }
-                                .font(Theme.hand(15)).foregroundStyle(.white)
-                                .frame(maxWidth: .infinity).padding(.vertical, 12)
-                                .background(Theme.accent, in: Capsule())
-                        }
-                    } else {
-                        ProgressView().frame(maxWidth: .infinity)
-                    }
-                }
-                .foregroundStyle(Theme.ink)
-                .padding(.horizontal, 16)
+                ExportButtons(file: file, image: image) { toast = $0 }
 
                 Group {
                     if let image {
@@ -338,33 +403,7 @@ struct ExportSheet: View {
                     Button("关闭") { dismiss() }.font(Theme.hand(15)).foregroundStyle(Theme.ink)
                 }
             }
-            .overlay {
-                if let toast {
-                    HStack(spacing: 8) {
-                        Image(systemName: toast.ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                            .font(.system(size: 22))
-                            .foregroundStyle(toast.ok ? Theme.income : Theme.expense)
-                        Text(toast.text).font(Theme.hand(16)).foregroundStyle(Theme.ink)
-                    }
-                    .padding(.horizontal, 18).padding(.vertical, 12)
-                    .background(Theme.paper, in: Capsule())
-                    .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
-                    .transition(.scale(scale: 0.9).combined(with: .opacity))
-                    .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("exportToast")
-                    .allowsHitTesting(false)
-                }
-            }
-            .animation(.snappy(duration: 0.25), value: toast)
-            .sensoryFeedback(trigger: toast) { _, t in
-                guard let t else { return nil }
-                return t.ok ? .success : .error
-            }
-            .task(id: toast) {
-                guard toast != nil else { return }
-                try? await Task.sleep(for: .seconds(1.8))
-                if !Task.isCancelled { toast = nil }
-            }
+            .exportToast($toast)
             .fullScreenCover(isPresented: $zooming) {
                 if let image { ZoomPreview(image: image) }
             }
@@ -392,6 +431,22 @@ struct ExportSheet: View {
                 if let c = removing { layout.remove(c) }
             }
             .task(id: layout) { await renderNow() }
+            // 换账期：重新排日历，印日期的开关保留
+            .onChange(of: calPeriod) { _, p in
+                var l = ExportLayout.calendar(p)
+                l.showDates = cal.showDates
+                l.dateStyle = cal.dateStyle
+                cal = l
+            }
+        }
+    }
+
+    private var hint: String {
+        switch (mode, layout.showDates) {
+        case (.free, true): "点 + 在上下左右拼一页；点页面换日期、调日期位置或移除"
+        case (.free, false): "点 + 在上下左右拼一页；点页面换日期或移除"
+        case (.calendar, true): "账期里每天一页，按日历排好；点页面调日期位置"
+        case (.calendar, false): "账期里每天一页，按日历排好"
         }
     }
 
@@ -414,38 +469,45 @@ struct ExportSheet: View {
 
     private var pageActions: [PaperAction] {
         guard let c = acting else { return [] }
-        var out = [PaperAction(title: "换一天") { picking = c }]
+        return actions(for: c)
+    }
+
+    /// 日历版面的日期是排好的，不能换、不能移除，只能调日期位置
+    private func actions(for c: ExportCell) -> [PaperAction] {
+        var out: [PaperAction] = []
+        if mode == .free { out.append(PaperAction(title: "换一天") { picking = c }) }
         if layout.showDates { out.append(PaperAction(title: "调日期位置") { editingMark = c }) }
-        if layout.pages.count > 1 {
+        if mode == .free, layout.pages.count > 1 {
             out.append(PaperAction(title: "移除这一页", destructive: true) { layout.remove(c) })
         }
         return out
     }
 
-    /// 拼图版面：整张图缩小显示，外面多留一圈放「+」
+    /// 拼图版面：整张图缩小显示；自由拼时外面多留一圈放「+」
     private var board: some View {
         GeometryReader { geo in
-            let addable = layout.addable
-            let minC = layout.minCol - 1, minR = layout.minRow - 1
-            let cols = layout.cols + 2, rows = layout.rows + 2
-            let k = min(geo.size.width / (CGFloat(cols) * page.width), geo.size.height / (CGFloat(rows) * page.height))
+            let addable = mode == .free ? layout.addable : []
+            let ring: CGFloat = mode == .free ? 1 : 0
+            let total = layout.size(page: page)
+            let k = min(geo.size.width / (total.width + 2 * ring * page.width),
+                        geo.size.height / (total.height + 2 * ring * page.height))
+            let ox = (geo.size.width - total.width * k) / 2, oy = (geo.size.height - total.height * k) / 2
             let cw = page.width * k, ch = page.height * k
-            let ox = (geo.size.width - CGFloat(cols) * cw) / 2, oy = (geo.size.height - CGFloat(rows) * ch) / 2
             let frame = { (c: ExportCell) in
-                CGRect(x: ox + CGFloat(c.col - minC) * cw, y: oy + CGFloat(c.row - minR) * ch, width: cw, height: ch)
+                let o = layout.origin(c, page: page)
+                return CGRect(x: ox + o.x * k, y: oy + o.y * k, width: cw, height: ch)
             }
             ZStack(alignment: .topLeading) {
-                let all = frame(ExportCell(col: layout.minCol, row: layout.minRow))
                 ExportCollage(layout: layout, page: page)
                     .scaleEffect(k, anchor: .topLeading)
-                    .frame(width: CGFloat(layout.cols) * cw, height: CGFloat(layout.rows) * ch, alignment: .topLeading)
+                    .frame(width: total.width * k, height: total.height * k, alignment: .topLeading)
                     .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
-                    .offset(x: all.minX, y: all.minY)
+                    .offset(x: ox, y: oy)
                     .allowsHitTesting(false)
                 ForEach(layout.cells, id: \.self) { c in
                     let f = frame(c)
-                    Button { acting = c } label: {
-                        Text(Fmt.string(layout.pages[c]!, "M月d日"))
+                    Button { if !actions(for: c).isEmpty { acting = c } } label: {
+                        Text(Fmt.string(layout.pages[c]!, mode == .free ? "M月d日" : "d"))
                             .font(Theme.hand(11)).foregroundStyle(.white)
                             .padding(.horizontal, 6).padding(.vertical, 2)
                             .background(.black.opacity(0.4), in: Capsule())
@@ -474,7 +536,7 @@ struct ExportSheet: View {
                     .offset(x: f.minX, y: f.minY)
                 }
                 // 每页右上角一个醒目的移除按钮，压在「+」上面（只剩一页时不显示）
-                if layout.pages.count > 1 {
+                if mode == .free, layout.pages.count > 1 {
                     ForEach(layout.cells, id: \.self) { c in
                         let f = frame(c)
                         Button { removing = c } label: {
@@ -505,22 +567,100 @@ struct ExportSheet: View {
         // 连着改几下时只画最后一次
         try? await Task.sleep(for: .milliseconds(250))
         guard !Task.isCancelled, let img = PageExport.render(current, page: page, context: context),
-              let data = img.pngData() else { return }
-        let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(PageExport.fileName(current) + ".png")
-        try? data.write(to: url, options: .atomic)
+              let url = PageExport.writePNG(img, name: PageExport.fileName(current)) else { return }
         image = img
         file = url
     }
 
-    private func saveToAlbum() {
+}
+
+// MARK: - 导出图片共用：存到相册 / 分享两个按钮，存完浮在面板中间的提示
+
+/// 存相册的结果
+struct ExportToast: Equatable { let ok: Bool; let text: String; var id = UUID() }
+
+/// 底部两个按钮：存到相册、分享；图还没画好时分享位置转圈
+struct ExportButtons: View {
+    let file: URL?
+    let image: UIImage?
+    let onSaved: (ExportToast) -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button(action: save) {
+                Label { Text("存到相册") } icon: { DoodleIcon(.photo, size: 18) }
+                    .font(Theme.hand(15))
+                    .frame(maxWidth: .infinity).padding(.vertical, 12)
+                    .background(Theme.paper, in: Capsule())
+            }
+            .disabled(file == nil)
+            if let file, let image {
+                ShareLink(item: file, preview: SharePreview(file.deletingPathExtension().lastPathComponent,
+                                                            image: Image(uiImage: image))) {
+                    Label { Text("分享") } icon: { DoodleIcon(.export, size: 18) }
+                        .font(Theme.hand(15)).foregroundStyle(.white)
+                        .frame(maxWidth: .infinity).padding(.vertical, 12)
+                        .background(Theme.accent, in: Capsule())
+                }
+            } else {
+                ProgressView().frame(maxWidth: .infinity)
+            }
+        }
+        .foregroundStyle(Theme.ink)
+        .padding(.horizontal, 16)
+    }
+
+    private func save() {
         guard let file else { return }
         PHPhotoLibrary.shared().performChanges {
             PHAssetCreationRequest.forAsset().addResource(with: .photo, fileURL: file, options: nil)
         } completionHandler: { ok, _ in
             Task { @MainActor in
-                toast = ok ? Toast(ok: true, text: "已存到相册") : Toast(ok: false, text: "没存上：请在设置里允许添加照片")
+                onSaved(ok ? ExportToast(ok: true, text: "已存到相册") : ExportToast(ok: false, text: "没存上：请在设置里允许添加照片"))
             }
         }
+    }
+}
+
+extension View {
+    /// 存相册的结果浮在中间显示 1.8 秒，带震动反馈
+    func exportToast(_ toast: Binding<ExportToast?>) -> some View {
+        modifier(ExportToastModifier(toast: toast))
+    }
+}
+
+private struct ExportToastModifier: ViewModifier {
+    @Binding var toast: ExportToast?
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if let toast {
+                    HStack(spacing: 8) {
+                        Image(systemName: toast.ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                            .font(.system(size: 22))
+                            .foregroundStyle(toast.ok ? Theme.income : Theme.expense)
+                        Text(toast.text).font(Theme.hand(16)).foregroundStyle(Theme.ink)
+                    }
+                    .padding(.horizontal, 18).padding(.vertical, 12)
+                    .background(Theme.paper, in: Capsule())
+                    .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
+                    .transition(.scale(scale: 0.9).combined(with: .opacity))
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("exportToast")
+                    .allowsHitTesting(false)
+                }
+            }
+            .animation(.snappy(duration: 0.25), value: toast)
+            .sensoryFeedback(trigger: toast) { _, t in
+                guard let t else { return nil }
+                return t.ok ? .success : .error
+            }
+            .task(id: toast) {
+                guard toast != nil else { return }
+                try? await Task.sleep(for: .seconds(1.8))
+                if !Task.isCancelled { toast = nil }
+            }
     }
 }
 
