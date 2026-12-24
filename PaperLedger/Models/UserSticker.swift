@@ -36,8 +36,6 @@ final class UserSticker {
     var cornerRaw: String = ""
     /// 抠图贴纸的涂抹修补（[BrushStroke] 的 JSON），坐标相对于 region 那块图；空 = 没修过
     var touchUps: Data?
-    /// 抠图贴纸去掉了和照片底色连着的同色部分（字缝、镂空，见 MaskHollow）
-    var hollow: Bool = false
 
     var strokes: [BrushStroke] {
         get { touchUps.flatMap { try? JSONDecoder().decode([BrushStroke].self, from: $0) } ?? [] }
@@ -147,12 +145,15 @@ struct BrushStroke: Codable, Equatable {
     var points: [CGPoint]
     /// 贴边：按照片颜色把这一笔收到物体上（见 StrokeSnap）；关掉就是涂到哪算哪
     var snap: Bool = false
+    /// 点选同色：不是一笔，而是点了一下，把点到的那一整块同色、连在一起的区域补上 / 去掉（points 只有点的那个位置）
+    var fill: Bool = false
 
-    init(erase: Bool, width: Double, points: [CGPoint], snap: Bool = false) {
+    init(erase: Bool, width: Double, points: [CGPoint], snap: Bool = false, fill: Bool = false) {
         self.erase = erase
         self.width = width
         self.points = points
         self.snap = snap
+        self.fill = fill
     }
 
     /// 0.8.37 存的笔画没有 snap 字段，读出来按「涂到哪算哪」
@@ -162,6 +163,7 @@ struct BrushStroke: Codable, Equatable {
         width = try c.decode(Double.self, forKey: .width)
         points = try c.decode([CGPoint].self, forKey: .points)
         snap = try c.decodeIfPresent(Bool.self, forKey: .snap) ?? false
+        fill = try c.decodeIfPresent(Bool.self, forKey: .fill) ?? false
     }
 
     /// 手指画的线会抖：每个点取前后 radius 个点的平均，首尾两点不动（线不会缩短）
@@ -277,16 +279,14 @@ enum SubjectLifter {
     // MARK: 遮罩：选中的主体 + 涂抹修补 → 抠出来的图
 
     /// 选中主体合起来的遮罩，再按顺序叠上涂抹的每一笔。一个主体都没选时从全黑开始（全靠涂）
-    static func mask(_ a: Analysis, instances: IndexSet, strokes: [BrushStroke], hollow: Bool = false) throws -> CGImage {
-        var base = instances.isEmpty ? blankMask(a.image.width, a.image.height) : try a.maskFor(instances)
-        // 去底色在涂抹之前：去多了还能用涂抹补回来
-        if hollow && !instances.isEmpty { base = MaskHollow.apply(to: base, photo: StrokeSnap.Photo(a.image)) }
+    static func mask(_ a: Analysis, instances: IndexSet, strokes: [BrushStroke]) throws -> CGImage {
+        let base = instances.isEmpty ? blankMask(a.image.width, a.image.height) : try a.maskFor(instances)
         return applying(strokes, to: base, photo: a.image)
     }
 
     /// 选中主体抠出来的图（透明背景）。cropped 为 false 时保持原图大小，用于在照片上高亮；什么都没留下时抛 noSubject
-    static func cutout(_ a: Analysis, instances: IndexSet, strokes: [BrushStroke] = [], hollow: Bool = false, cropped: Bool) throws -> CGImage {
-        guard let art = compose(a.image, mask: try mask(a, instances: instances, strokes: strokes, hollow: hollow), cropped: cropped)
+    static func cutout(_ a: Analysis, instances: IndexSet, strokes: [BrushStroke] = [], cropped: Bool) throws -> CGImage {
+        guard let art = compose(a.image, mask: try mask(a, instances: instances, strokes: strokes), cropped: cropped)
         else { throw LiftError.noSubject }
         return art
     }
@@ -312,9 +312,13 @@ enum SubjectLifter {
         let size = CGSize(width: w, height: h)
         let ctx = grayContext(w, h)
         ctx.draw(mask, in: CGRect(origin: .zero, size: size))
-        let px = strokes.contains { $0.snap } && photo.width == w && photo.height == h ? StrokeSnap.Photo(photo) : nil
+        let px = strokes.contains { $0.snap || $0.fill } && photo.width == w && photo.height == h ? StrokeSnap.Photo(photo) : nil
         for s in strokes {
-            if s.snap, let px {
+            if s.fill {
+                guard let px, let p = s.points.first, let data = ctx.data else { continue }
+                StrokeSnap.fillRegion(erase: s.erase, at: (x: Int(p.x * size.width), y: Int(p.y * size.height)),
+                                      mask: data.assumingMemoryBound(to: UInt8.self), bpr: ctx.bytesPerRow, photo: px)
+            } else if s.snap, let px {
                 let lw = max(CGFloat(s.width) * size.width, 1)
                 let stroke = raster(s, size, extra: 0), ring = raster(s, size, extra: lw * 1.5)
                 let core = raster(s, size, extra: -lw * 0.7)   // 中心线：笔宽的 3 成
@@ -334,9 +338,9 @@ enum SubjectLifter {
 
     /// 涂过的地方修边（见 regularized），没涂过的地方保持系统给的边。
     /// 涂到哪算哪的笔画：起伏小于大约半个笔宽的都抹平，力度按最细的那笔算，细笔才不会被抹没。
-    /// 贴边的笔画边已经跟着照片走了，只去掉零星的单个像素、把锯齿边磨顺
+    /// 贴边的笔画边已经跟着照片走了，只去掉零星的单个像素、把锯齿边磨顺。点选同色的边就是照片里的边，不修
     static func finished(_ raw: CGImage, strokes: [BrushStroke]) -> CGImage {
-        let strokes = strokes.filter { !$0.points.isEmpty }
+        let strokes = strokes.filter { !$0.points.isEmpty && !$0.fill }
         let size = CGSize(width: raw.width, height: raw.height)
         var out = raw
         for group in [strokes.filter { !$0.snap }, strokes.filter(\.snap)] where !group.isEmpty {
@@ -651,12 +655,12 @@ enum UserStickerArtBackfill {
             .filter { $0.art == nil && $0.source != nil && !$0.subjects.isEmpty }
         for st in todo {
             guard let data = st.source else { continue }
-            let subjects = IndexSet(st.subjects), crop = st.crop, region = st.region, strokes = st.strokes, hollow = st.hollow
+            let subjects = IndexSet(st.subjects), crop = st.crop, region = st.region, strokes = st.strokes
             let png: Data? = await Task.detached {
                 guard let full = UIImage(data: data),
                       let a = try? SubjectLifter.analyze(SubjectLifter.region(full, region)),
                       let art = try? SubjectLifter.cutout(a, instances: subjects.intersection(a.instances),
-                                                         strokes: strokes, hollow: hollow, cropped: true)
+                                                         strokes: strokes, cropped: true)
                 else { return nil }
                 let r = crop.count == 4 ? CGRect(x: crop[0], y: crop[1], width: crop[2], height: crop[3]) : CropMath.full
                 return StickerBaker.png(StickerBaker.crop(art, r))

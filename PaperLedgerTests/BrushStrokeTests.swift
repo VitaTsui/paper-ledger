@@ -159,4 +159,43 @@ final class BrushStrokeTests: XCTestCase {
         let s = try JSONDecoder().decode([BrushStroke].self, from: Data(json.utf8))
         XCTAssertEqual(s.first?.snap, false)
     }
+
+    // MARK: 点选同色
+
+    /// 200×100 黑底；两个块 x 30...90、110...170，y 20...80（左上原点），每块外圈 3 像素白边、里面黑（像 logo 的字）
+    func logo() -> CGImage {
+        let f = UIGraphicsImageRendererFormat(); f.scale = 1
+        return UIGraphicsImageRenderer(size: CGSize(width: 200, height: 100), format: f).image { c in
+            UIColor.black.setFill(); c.fill(CGRect(x: 0, y: 0, width: 200, height: 100))
+            for x in [30, 110] {
+                UIColor.white.setFill(); c.fill(CGRect(x: x, y: 20, width: 60, height: 60))
+                UIColor.black.setFill(); c.fill(CGRect(x: x + 3, y: 23, width: 54, height: 54))
+            }
+        }.cgImage!
+    }
+
+    /// 主体把两个字和中间的黑缝一起框进来了：点一下缝，只去掉缝，字里面的黑被白边隔开，留着
+    func testPickEraseRemovesOnlyTappedRegion() {
+        let ctx = CGContext(data: nil, width: 200, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+        ctx.setFillColor(gray: 1, alpha: 1)
+        ctx.fill(CGRect(x: 30, y: 20, width: 140, height: 60))
+        let tap = BrushStroke(erase: true, width: 0, points: [CGPoint(x: 0.5, y: 0.5)], fill: true)
+        let m = SubjectLifter.applying([tap], to: ctx.makeImage()!, photo: logo())
+        XCTAssertEqual(gray(m, 100, 50), 0)       // 缝：去掉
+        XCTAssertEqual(gray(m, 100, 25), 0)
+        XCTAssertEqual(gray(m, 60, 50), 255)      // 字里面的黑：留着
+        XCTAssertEqual(gray(m, 140, 50), 255)
+        XCTAssertEqual(gray(m, 31, 50), 255)      // 白边：留着
+    }
+
+    /// 从空白开始，点一下字里面：只补上那一块黑，白边和外面的黑都不补
+    func testPickAddFillsTappedRegion() {
+        let tap = BrushStroke(erase: false, width: 0, points: [CGPoint(x: 0.3, y: 0.5)], fill: true)
+        let m = SubjectLifter.applying([tap], to: SubjectLifter.blankMask(200, 100), photo: logo())
+        XCTAssertEqual(gray(m, 60, 50), 255)
+        XCTAssertEqual(gray(m, 31, 50), 0)
+        XCTAssertEqual(gray(m, 10, 50), 0)
+        XCTAssertEqual(gray(m, 140, 50), 0)
+    }
 }

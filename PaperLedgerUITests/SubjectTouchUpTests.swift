@@ -47,6 +47,14 @@ final class SubjectTouchUpTests: XCTestCase {
         shot("1-brush")
         app.buttons["撤销"].tap()
         XCTAssertEqual(canvas.value as? String, "1笔")
+        // 点选同色：点一下也算一步，撤销掉
+        app.buttons["segment-点选同色"].tap()
+        XCTAssertFalse(app.buttons["snapToggle"].exists, "点选同色时没有笔粗细、贴边")
+        canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertEqual(canvas.value as? String, "2笔")
+        app.buttons["撤销"].tap()
+        XCTAssertEqual(canvas.value as? String, "1笔")
+        app.buttons["segment-涂抹"].tap()
         app.navigationBars["涂抹修补"].buttons["完成"].tap()
 
         XCTAssertTrue(app.buttons["涂抹修补"].staticTexts["已修补"].waitForExistence(timeout: 3)
