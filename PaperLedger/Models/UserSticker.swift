@@ -34,6 +34,13 @@ final class UserSticker {
     var region: [Double] = []
     /// 原图 / 拍立得的圆角（StickerCorner.rawValue）；空 = 无
     var cornerRaw: String = ""
+    /// 抠图贴纸的涂抹修补（[BrushStroke] 的 JSON），坐标相对于 region 那块图；空 = 没修过
+    var touchUps: Data?
+
+    var strokes: [BrushStroke] {
+        get { touchUps.flatMap { try? JSONDecoder().decode([BrushStroke].self, from: $0) } ?? [] }
+        set { touchUps = newValue.isEmpty ? nil : try? JSONEncoder().encode(newValue) }
+    }
 
     var style: UserStickerStyle { UserStickerStyle(rawValue: styleRaw) ?? .cutout }
 
@@ -130,23 +137,42 @@ enum CaptionAlign: String, CaseIterable {
 
 // MARK: - 抠主体（iOS 17 起，和相册「长按提取主体」是同一能力；模拟器上不可用）
 
+/// 涂抹修补的一笔：系统找的主体缺了或多了，手指涂一下补上 / 擦掉。
+/// 坐标是抠主体用的那张图（整张或框选的那块）上的比例，左上原点；粗细是占图宽的比例
+struct BrushStroke: Codable, Equatable {
+    var erase: Bool
+    var width: Double
+    var points: [CGPoint]
+}
+
 enum SubjectLifter {
+    /// 一张图的主体分析结果：有哪些主体、某一点是哪个主体、某几个主体合起来的遮罩
     struct Analysis {
         let image: CGImage
-        let observation: VNInstanceMaskObservation
-        let handler: VNImageRequestHandler
-        var instances: IndexSet { observation.allInstances }
+        let instances: IndexSet
+        fileprivate let labelAt: (CGPoint) -> Int?
+        /// 选中主体的遮罩：和 image 一样大的灰度图，白 = 要，黑 = 不要
+        fileprivate let maskFor: (IndexSet) throws -> CGImage
     }
 
     /// 这台设备能不能抠主体。能跑 iOS 18 的真机都支持（A12 起），只有模拟器不行。
     /// 打开做贴纸页时就要知道：等分析失败才去掉「主体」选项的话，选项条会在手指点下去的那一刻重排，点击丢掉
     static let isSupported: Bool = {
         #if targetEnvironment(simulator)
-        return false
+        return fakeSubjects
         #else
         return true
         #endif
     }()
+
+    /// UI 测试用：模拟器上没有抠主体能力，用两个固定方块当主体，走通选主体、涂抹修补的流程
+    static var fakeSubjects: Bool {
+        #if DEBUG
+        return ProcessInfo.processInfo.arguments.contains("-fakeSubjects")
+        #else
+        return false
+        #endif
+    }
 
     enum LiftError: LocalizedError {
         case unsupported, noSubject
@@ -161,16 +187,31 @@ enum SubjectLifter {
     /// 先把照片转正、缩到最长边 2048，再做主体分割
     static func analyze(_ photo: UIImage) throws -> Analysis {
         let image = normalized(photo, maxSide: 2048)
+        if fakeSubjects { return fake(image) }
         let request = VNGenerateForegroundInstanceMaskRequest()
         let handler = VNImageRequestHandler(cgImage: image)
         do { try handler.perform([request]) } catch { throw LiftError.unsupported }
         guard let obs = request.results?.first, !obs.allInstances.isEmpty else { throw LiftError.noSubject }
-        return Analysis(image: image, observation: obs, handler: handler)
+        return Analysis(image: image, instances: obs.allInstances, labelAt: { label(obs.instanceMask, at: $0) }) { s in
+            // 系统按原图大小给出软边遮罩（0...1 的浮点），转成 8 位灰度
+            let buffer = try obs.generateScaledMaskForImage(forInstances: s, from: handler)
+            let ci = CIImage(cvPixelBuffer: buffer)
+            guard let cg = CIContext().createCGImage(ci, from: ci.extent, format: .L8, colorSpace: CGColorSpaceCreateDeviceGray())
+            else { throw LiftError.noSubject }
+            return cg
+        }
+    }
+
+    /// 没找到主体时的空白分析：没有主体可点，只能用涂抹自己涂出来
+    static func blank(_ photo: UIImage) -> Analysis {
+        let image = normalized(photo, maxSide: 2048)
+        return Analysis(image: image, instances: IndexSet(), labelAt: { _ in nil }) { _ in blankMask(image.width, image.height) }
     }
 
     /// 点在照片上的位置（0...1，左上原点）对应哪个主体；点在背景上返回 nil
-    static func instance(at point: CGPoint, in a: Analysis) -> Int? {
-        let mask = a.observation.instanceMask
+    static func instance(at point: CGPoint, in a: Analysis) -> Int? { a.labelAt(point) }
+
+    private static func label(_ mask: CVPixelBuffer, at point: CGPoint) -> Int? {
         CVPixelBufferLockBaseAddress(mask, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(mask, .readOnly) }
         let w = CVPixelBufferGetWidth(mask), h = CVPixelBufferGetHeight(mask)
@@ -181,13 +222,116 @@ enum SubjectLifter {
         return label == 0 ? nil : label
     }
 
-    /// 选中主体抠出来的图（透明背景）。cropped 为 false 时保持原图大小，用于在照片上高亮
-    static func cutout(_ a: Analysis, instances: IndexSet, cropped: Bool) throws -> CGImage {
-        let buffer = try a.observation.generateMaskedImage(ofInstances: instances, from: a.handler,
-                                                          croppedToInstancesExtent: cropped)
-        let ci = CIImage(cvPixelBuffer: buffer)
-        guard let cg = CIContext().createCGImage(ci, from: ci.extent) else { throw LiftError.noSubject }
-        return cg
+    /// 测试用的假主体：左边、右边各一个方块（比例坐标）
+    static let fakeBoxes = [CGRect(x: 0.08, y: 0.25, width: 0.36, height: 0.5), CGRect(x: 0.56, y: 0.25, width: 0.36, height: 0.5)]
+
+    private static func fake(_ image: CGImage) -> Analysis {
+        Analysis(image: image, instances: IndexSet(1...fakeBoxes.count), labelAt: { p in
+            fakeBoxes.firstIndex { $0.contains(p) }.map { $0 + 1 }
+        }) { s in
+            let w = image.width, h = image.height
+            let ctx = grayContext(w, h)
+            ctx.setFillColor(gray: 1, alpha: 1)
+            for i in s where (1...fakeBoxes.count).contains(i) {
+                let r = fakeBoxes[i - 1]
+                ctx.fill(CGRect(x: r.minX * CGFloat(w), y: (1 - r.maxY) * CGFloat(h), width: r.width * CGFloat(w), height: r.height * CGFloat(h)))
+            }
+            return ctx.makeImage()!
+        }
+    }
+
+    // MARK: 遮罩：选中的主体 + 涂抹修补 → 抠出来的图
+
+    /// 选中主体合起来的遮罩，再按顺序叠上涂抹的每一笔。一个主体都没选时从全黑开始（全靠涂）
+    static func mask(_ a: Analysis, instances: IndexSet, strokes: [BrushStroke]) throws -> CGImage {
+        let base = instances.isEmpty ? blankMask(a.image.width, a.image.height) : try a.maskFor(instances)
+        return applying(strokes, to: base)
+    }
+
+    /// 选中主体抠出来的图（透明背景）。cropped 为 false 时保持原图大小，用于在照片上高亮；什么都没留下时抛 noSubject
+    static func cutout(_ a: Analysis, instances: IndexSet, strokes: [BrushStroke] = [], cropped: Bool) throws -> CGImage {
+        guard let art = compose(a.image, mask: try mask(a, instances: instances, strokes: strokes), cropped: cropped)
+        else { throw LiftError.noSubject }
+        return art
+    }
+
+    static func blankMask(_ w: Int, _ h: Int) -> CGImage {
+        let ctx = grayContext(w, h)
+        ctx.setFillColor(gray: 0, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage()!
+    }
+
+    /// 在遮罩上画涂抹的笔画：补上画白，擦掉画黑；圆头圆角，一个点就是一个圆
+    static func applying(_ strokes: [BrushStroke], to mask: CGImage) -> CGImage {
+        guard !strokes.isEmpty else { return mask }
+        let w = CGFloat(mask.width), h = CGFloat(mask.height)
+        let ctx = grayContext(mask.width, mask.height)
+        ctx.draw(mask, in: CGRect(x: 0, y: 0, width: w, height: h))
+        // 笔画坐标是左上原点
+        ctx.translateBy(x: 0, y: h)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        for s in strokes where !s.points.isEmpty {
+            let lw = max(CGFloat(s.width) * w, 1)
+            let pts = s.points.map { CGPoint(x: $0.x * w, y: $0.y * h) }
+            ctx.setStrokeColor(gray: s.erase ? 0 : 1, alpha: 1)
+            ctx.setFillColor(gray: s.erase ? 0 : 1, alpha: 1)
+            if pts.count == 1 {
+                ctx.fillEllipse(in: CGRect(x: pts[0].x - lw / 2, y: pts[0].y - lw / 2, width: lw, height: lw))
+            } else {
+                ctx.setLineWidth(lw)
+                ctx.addLines(between: pts)
+                ctx.strokePath()
+            }
+        }
+        return ctx.makeImage()!
+    }
+
+    /// 按遮罩把图抠出来（遮罩的灰度就是透明度）；cropped 时裁到留下部分的外框。遮罩全黑返回 nil
+    static func compose(_ image: CGImage, mask: CGImage, cropped: Bool) -> CGImage? {
+        guard let box = bounds(of: mask) else { return nil }
+        let w = image.width, h = image.height
+        let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        let full = CGRect(x: 0, y: 0, width: w, height: h)
+        ctx.clip(to: full, mask: mask)
+        ctx.draw(image, in: full)
+        guard let out = ctx.makeImage() else { return nil }
+        return cropped ? out.cropping(to: box) : out
+    }
+
+    /// 遮罩里留下部分（灰度 > 8）的外框，像素坐标、左上原点；全黑返回 nil
+    static func bounds(of mask: CGImage) -> CGRect? {
+        let w = mask.width, h = mask.height
+        let ctx = grayContext(w, h)
+        ctx.draw(mask, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let data = ctx.data else { return nil }
+        let bpr = ctx.bytesPerRow
+        let px = data.assumingMemoryBound(to: UInt8.self)
+        var minX = w, minY = h, maxX = -1, maxY = -1
+        for y in 0..<h {
+            let row = px + y * bpr
+            var x = 0
+            while x < w {
+                if row[x] > 8 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+                x += 1
+            }
+        }
+        guard maxX >= 0 else { return nil }
+        return CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
+    }
+
+    private static func grayContext(_ w: Int, _ h: Int) -> CGContext {
+        CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
     }
 
     /// 抠主体用的照片：框选了范围就只取那一块（主体编号按这块图算）
@@ -388,11 +532,12 @@ enum UserStickerArtBackfill {
             .filter { $0.art == nil && $0.source != nil && !$0.subjects.isEmpty }
         for st in todo {
             guard let data = st.source else { continue }
-            let subjects = IndexSet(st.subjects), crop = st.crop, region = st.region
+            let subjects = IndexSet(st.subjects), crop = st.crop, region = st.region, strokes = st.strokes
             let png: Data? = await Task.detached {
                 guard let full = UIImage(data: data),
                       let a = try? SubjectLifter.analyze(SubjectLifter.region(full, region)),
-                      let art = try? SubjectLifter.cutout(a, instances: subjects.intersection(a.instances), cropped: true)
+                      let art = try? SubjectLifter.cutout(a, instances: subjects.intersection(a.instances),
+                                                         strokes: strokes, cropped: true)
                 else { return nil }
                 let r = crop.count == 4 ? CGRect(x: crop[0], y: crop[1], width: crop[2], height: crop[3]) : CropMath.full
                 return StickerBaker.png(StickerBaker.crop(art, r))

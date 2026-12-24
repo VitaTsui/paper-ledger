@@ -1,0 +1,216 @@
+import SwiftUI
+
+/// 涂抹修补：系统找的主体缺了一块、或者把旁边的东西也带上了，用手指修。
+/// 已经要的部分亮着、其余压暗；一根手指涂（「补上」把涂到的地方加进贴纸，「擦掉」去掉），两根手指缩放、拖动照片
+struct SubjectTouchUpSheet: View {
+    let photo: CGImage
+    /// 选中主体的遮罩（还没叠涂抹）
+    let base: CGImage
+    let onDone: ([BrushStroke]) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var strokes: [BrushStroke]
+    @State private var erase = false
+    @State private var brush: BrushSize = .medium
+    /// 正在涂的这一笔（画布坐标）
+    @State private var current: [CGPoint] = []
+    @State private var drawing = false
+    /// base 叠上所有笔画后的遮罩，和按它抠出的图（原图大小、透明背景）
+    @State private var mask: CGImage?
+    @State private var lit: UIImage?
+    @State private var view = PanZoom()
+    @State private var pinchStart: PanZoom?
+    private let photoImage: UIImage
+
+    enum BrushSize: CaseIterable, Hashable {
+        case small, medium, large
+        var title: String {
+            switch self {
+            case .small: "细"
+            case .medium: "中"
+            case .large: "粗"
+            }
+        }
+        /// 屏幕上的笔宽（点）；放大照片后涂得更细
+        var points: CGFloat {
+            switch self {
+            case .small: 10
+            case .medium: 22
+            case .large: 40
+            }
+        }
+    }
+
+    init(photo: CGImage, base: CGImage, strokes: [BrushStroke], onDone: @escaping ([BrushStroke]) -> Void) {
+        self.photo = photo
+        self.base = base
+        self.onDone = onDone
+        photoImage = UIImage(cgImage: photo)
+        _strokes = State(initialValue: strokes)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                canvas
+                    .background(PaperView(kind: .dot))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                Text("一根手指涂：「补上」把涂到的地方加进贴纸，「擦掉」去掉；两根手指缩放、拖动照片")
+                    .font(Theme.hand(13)).foregroundStyle(Theme.inkSoft)
+                    .multilineTextAlignment(.center)
+
+                HStack(spacing: 10) {
+                    PaperSegmented(selection: $erase, options: [.init(value: false, title: "补上"), .init(value: true, title: "擦掉")],
+                                   color: { $0 ? Theme.expense : Theme.income }, fontSize: 14)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("笔粗细").font(Theme.hand(11)).foregroundStyle(Theme.inkSoft).padding(.leading, 4)
+                        PaperSegmented(selection: $brush, title: \.title, fontSize: 13)
+                    }
+                    .frame(width: 140)
+                }
+
+                HStack(spacing: 12) {
+                    smallButton("撤销", icon: "arrow.uturn.backward") { undo() }
+                        .disabled(strokes.isEmpty)
+                    smallButton("全部重来", icon: "arrow.counterclockwise") { clear() }
+                        .disabled(strokes.isEmpty)
+                }
+            }
+            .padding()
+            .background(Theme.desk.ignoresSafeArea())
+            .navigationTitle("涂抹修补")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { onDone(strokes); dismiss() }
+                }
+            }
+            .task { rebuild() }
+        }
+        .tint(Theme.accent)
+    }
+
+    private var canvas: some View {
+        GeometryReader { geo in
+            let size = geo.size
+            let box = Self.fit(CGSize(width: photo.width, height: photo.height), in: size)
+            let r = view.apply(box, in: size)
+            ZStack(alignment: .topLeading) {
+                placed(Image(uiImage: photoImage).resizable(), r)
+                placed(Color.black.opacity(0.5), r)
+                if let lit { placed(Image(uiImage: lit).resizable(), r) }
+                // 正在涂的这一笔马上显示结果：补上 = 露出原图，擦掉 = 压暗
+                if !current.isEmpty {
+                    ZStack(alignment: .topLeading) {
+                        placed(Image(uiImage: photoImage).resizable(), r)
+                        if erase { placed(Color.black.opacity(0.5), r) }
+                    }
+                    .frame(width: size.width, height: size.height, alignment: .topLeading)
+                    .mask(StrokeShape(points: current, width: brush.points))
+                    StrokeShape(points: current, width: brush.points)
+                        .stroke(erase ? Theme.expense : Theme.income, lineWidth: 1.5)
+                        .opacity(0.8)
+                }
+            }
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            .clipped()
+            .contentShape(Rectangle())
+            .gesture(PanPinchTouch { handle($0, box: box, rect: r, size: size) })
+            .accessibilityElement(children: .ignore)
+            .accessibilityIdentifier("touchUpCanvas")
+            .accessibilityValue("\(strokes.count)笔")
+        }
+    }
+
+    private func placed(_ v: some View, _ r: CGRect) -> some View {
+        v.frame(width: r.width, height: r.height).position(x: r.midX, y: r.midY)
+    }
+
+    private func handle(_ e: PanPinchTouch.Event, box: CGRect, rect r: CGRect, size: CGSize) {
+        switch e {
+        case .oneBegan(let p):
+            drawing = true
+            current = [p]
+        case .oneMoved(let p):
+            guard drawing else { return }
+            if let last = current.last, hypot(p.x - last.x, p.y - last.y) < 1.5 { return }
+            current.append(p)
+        case .twoBegan:
+            // 第二根手指落下：这一笔不算，改成缩放、拖动
+            drawing = false
+            current = []
+            pinchStart = view
+        case .twoChanged(let m, let a, let loc):
+            guard let s = pinchStart else { return }
+            var v = PanZoom.pinch(from: s, magnification: m, anchor: a, location: loc, in: size)
+            v.clamp(box: box, in: size)
+            view = v
+        case .ended:
+            if drawing, !current.isEmpty, r.width > 0, r.height > 0 {
+                commit(BrushStroke(erase: erase, width: Double(brush.points / r.width),
+                                   points: current.map { CGPoint(x: ($0.x - r.minX) / r.width, y: ($0.y - r.minY) / r.height) }))
+            }
+            drawing = false
+            current = []
+            pinchStart = nil
+        case .doubleTap:
+            break
+        }
+    }
+
+    private func commit(_ s: BrushStroke) {
+        strokes.append(s)
+        let m = SubjectLifter.applying([s], to: mask ?? base)
+        mask = m
+        lit = SubjectLifter.compose(photo, mask: m, cropped: false).map(UIImage.init(cgImage:))
+    }
+
+    private func undo() {
+        strokes.removeLast()
+        rebuild()
+    }
+
+    private func clear() {
+        strokes = []
+        rebuild()
+    }
+
+    private func rebuild() {
+        let m = SubjectLifter.applying(strokes, to: base)
+        mask = m
+        lit = SubjectLifter.compose(photo, mask: m, cropped: false).map(UIImage.init(cgImage:))
+    }
+
+    private func smallButton(_ t: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(t, systemImage: icon)
+                .font(Theme.hand(14)).foregroundStyle(Theme.ink)
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .background(Theme.paper, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    static func fit(_ s: CGSize, in size: CGSize) -> CGRect {
+        let k = min(size.width / max(s.width, 1), size.height / max(s.height, 1))
+        let w = s.width * k, h = s.height * k
+        return CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h)
+    }
+}
+
+/// 涂抹的笔迹：圆头粗线；只有一个点时是个圆
+private struct StrokeShape: Shape {
+    let points: [CGPoint]
+    let width: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        guard let first = points.first else { return Path() }
+        if points.count == 1 {
+            return Path(ellipseIn: CGRect(x: first.x - width / 2, y: first.y - width / 2, width: width, height: width))
+        }
+        var p = Path()
+        p.addLines(points)
+        return p.strokedPath(StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round))
+    }
+}
