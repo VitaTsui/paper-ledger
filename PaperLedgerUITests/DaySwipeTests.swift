@@ -213,6 +213,9 @@ final class StartDaySheetTests: XCTestCase {
             .write(to: URL(fileURLWithPath: dir).appendingPathComponent("startday-sheet.png"))
         d17.tap()
         XCTAssertTrue(app.buttons["账期起始日，每月 17 日"].waitForExistence(timeout: 2))
+        // 账期标题下面多了一行「xxxx年x月账期」，和下面的卡片之间要留空
+        try? XCUIScreen.main.screenshot().pngRepresentation
+            .write(to: URL(fileURLWithPath: dir).appendingPathComponent("startday-header.png"))
     }
 }
 

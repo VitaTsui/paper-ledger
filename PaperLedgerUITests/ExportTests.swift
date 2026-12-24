@@ -83,7 +83,12 @@ final class ExportExtrasTests: XCTestCase {
         expectation(for: NSPredicate(format: "label BEGINSWITH '1 页'"), evaluatedWith: status)
         waitForExpectations(timeout: 15)
 
-        // 日期默认印上，不带周几、农历；打开农历
+        // 默认不印日期，也就没有周几、农历开关；打开「印日期」后两者默认关，再打开农历
+        let printDate = app.buttons["印日期"].firstMatch
+        XCTAssertEqual(printDate.value as? String, "关")
+        XCTAssertFalse(app.buttons["周几"].exists)
+        printDate.tap()
+        XCTAssertEqual(printDate.value as? String, "开")
         XCTAssertEqual(app.buttons["周几"].value as? String, "关")
         XCTAssertEqual(app.buttons["农历"].value as? String, "关")
         app.buttons["农历"].tap()
