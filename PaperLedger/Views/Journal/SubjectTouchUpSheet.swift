@@ -15,7 +15,6 @@ struct SubjectTouchUpSheet: View {
     @State private var current: [CGPoint] = []
     @State private var drawing = false
     /// base 叠上所有笔画后的遮罩，和按它抠出的图（原图大小、透明背景）
-    @State private var mask: CGImage?
     @State private var lit: UIImage?
     @State private var view = PanZoom()
     @State private var pinchStart: PanZoom?
@@ -149,7 +148,7 @@ struct SubjectTouchUpSheet: View {
         case .ended:
             if drawing, !current.isEmpty, r.width > 0, r.height > 0 {
                 commit(BrushStroke(erase: erase, width: Double(brush.points / r.width),
-                                   points: current.map { CGPoint(x: ($0.x - r.minX) / r.width, y: ($0.y - r.minY) / r.height) }))
+                                   points: BrushStroke.smoothed(current).map { CGPoint(x: ($0.x - r.minX) / r.width, y: ($0.y - r.minY) / r.height) }))
             }
             drawing = false
             current = []
@@ -159,11 +158,10 @@ struct SubjectTouchUpSheet: View {
         }
     }
 
+    /// 每笔都从 base 重新叠全部笔画：修圆是看整片涂过的地方一起修的，一笔一笔叠的话结果和重开时不一样
     private func commit(_ s: BrushStroke) {
         strokes.append(s)
-        let m = SubjectLifter.applying([s], to: mask ?? base)
-        mask = m
-        lit = SubjectLifter.compose(photo, mask: m, cropped: false).map(UIImage.init(cgImage:))
+        rebuild()
     }
 
     private func undo() {
@@ -178,7 +176,6 @@ struct SubjectTouchUpSheet: View {
 
     private func rebuild() {
         let m = SubjectLifter.applying(strokes, to: base)
-        mask = m
         lit = SubjectLifter.compose(photo, mask: m, cropped: false).map(UIImage.init(cgImage:))
     }
 
@@ -206,6 +203,7 @@ private struct StrokeShape: Shape {
 
     func path(in rect: CGRect) -> Path {
         guard let first = points.first else { return Path() }
+        let points = BrushStroke.smoothed(points)
         if points.count == 1 {
             return Path(ellipseIn: CGRect(x: first.x - width / 2, y: first.y - width / 2, width: width, height: width))
         }

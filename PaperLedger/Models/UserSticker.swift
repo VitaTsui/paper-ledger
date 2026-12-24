@@ -143,6 +143,20 @@ struct BrushStroke: Codable, Equatable {
     var erase: Bool
     var width: Double
     var points: [CGPoint]
+
+    /// 手指画的线会抖：每个点取前后 radius 个点的平均，首尾两点不动（线不会缩短）
+    static func smoothed(_ pts: [CGPoint], radius: Int = 4) -> [CGPoint] {
+        guard pts.count > 2, radius > 0 else { return pts }
+        var out = pts
+        for i in 1..<(pts.count - 1) {
+            let k = min(radius, i, pts.count - 1 - i)
+            var x: CGFloat = 0, y: CGFloat = 0
+            for j in (i - k)...(i + k) { x += pts[j].x; y += pts[j].y }
+            let n = CGFloat(2 * k + 1)
+            out[i] = CGPoint(x: x / n, y: y / n)
+        }
+        return out
+    }
 }
 
 enum SubjectLifter {
@@ -262,31 +276,72 @@ enum SubjectLifter {
         return ctx.makeImage()!
     }
 
-    /// 在遮罩上画涂抹的笔画：补上画白，擦掉画黑；圆头圆角，一个点就是一个圆
+    /// 在遮罩上画涂抹的笔画：补上画白，擦掉画黑；圆头圆角，一个点就是一个圆。
+    /// 画完把涂过的地方边缘修圆（见 regularized），没涂过的地方保持系统给的边
     static func applying(_ strokes: [BrushStroke], to mask: CGImage) -> CGImage {
+        let strokes = strokes.filter { !$0.points.isEmpty }
         guard !strokes.isEmpty else { return mask }
         let w = CGFloat(mask.width), h = CGFloat(mask.height)
         let ctx = grayContext(mask.width, mask.height)
         ctx.draw(mask, in: CGRect(x: 0, y: 0, width: w, height: h))
-        // 笔画坐标是左上原点
-        ctx.translateBy(x: 0, y: h)
+        for s in strokes {
+            draw(s, in: ctx, size: CGSize(width: w, height: h), gray: s.erase ? 0 : 1, extra: 0)
+        }
+        // 修圆的力度跟着笔粗细走：起伏小于大约半个笔宽的都抹平。按最细的那笔算，细笔才不会被抹没
+        let thinnest = strokes.map { max(CGFloat($0.width) * w, 1) }.min()!
+        let sigma = max(thinnest * 0.35, 1)
+        // 修圆只动笔画附近（笔画外扩 2σ）
+        let area = grayContext(mask.width, mask.height)
+        area.setFillColor(gray: 0, alpha: 1)
+        area.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        for s in strokes { draw(s, in: area, size: CGSize(width: w, height: h), gray: 1, extra: sigma * 4) }
+        let drawn = ctx.makeImage()!
+        return regularized(drawn, sigma: sigma, area: area.makeImage()!) ?? drawn
+    }
+
+    /// 一笔画进灰度上下文；笔画坐标是左上原点，extra 是额外加粗的像素
+    private static func draw(_ s: BrushStroke, in ctx: CGContext, size: CGSize, gray: CGFloat, extra: CGFloat) {
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        ctx.translateBy(x: 0, y: size.height)
         ctx.scaleBy(x: 1, y: -1)
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
-        for s in strokes where !s.points.isEmpty {
-            let lw = max(CGFloat(s.width) * w, 1)
-            let pts = s.points.map { CGPoint(x: $0.x * w, y: $0.y * h) }
-            ctx.setStrokeColor(gray: s.erase ? 0 : 1, alpha: 1)
-            ctx.setFillColor(gray: s.erase ? 0 : 1, alpha: 1)
-            if pts.count == 1 {
-                ctx.fillEllipse(in: CGRect(x: pts[0].x - lw / 2, y: pts[0].y - lw / 2, width: lw, height: lw))
-            } else {
-                ctx.setLineWidth(lw)
-                ctx.addLines(between: pts)
-                ctx.strokePath()
-            }
+        ctx.setStrokeColor(gray: gray, alpha: 1)
+        ctx.setFillColor(gray: gray, alpha: 1)
+        let lw = max(CGFloat(s.width) * size.width, 1) + extra
+        let pts = s.points.map { CGPoint(x: $0.x * size.width, y: $0.y * size.height) }
+        if pts.count == 1 {
+            ctx.fillEllipse(in: CGRect(x: pts[0].x - lw / 2, y: pts[0].y - lw / 2, width: lw, height: lw))
+        } else {
+            ctx.setLineWidth(lw)
+            ctx.addLines(between: pts)
+            ctx.strokePath()
         }
-        return ctx.makeImage()!
+    }
+
+    private static let maskContext = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull()])
+
+    /// 手涂的边坑坑洼洼：几笔之间的缺口、笔画和主体边接不齐的台阶、圆头留下的一串弧。
+    /// 先模糊再收紧成边：小起伏被抹平、凹口和笔画间的小洞被填上，边变成顺滑的曲线。
+    /// 只在 area（笔画附近）里用修圆的结果，其余地方原样
+    private static func regularized(_ mask: CGImage, sigma: CGFloat, area: CGImage) -> CGImage? {
+        let m = CIImage(cgImage: mask)
+        // 收紧成边：k 越大边越硬（24 时软边约 1 像素，不出锯齿）；按 45% 收，略偏向填上笔画之间的小洞
+        let k: CGFloat = 24, cut: CGFloat = 0.45
+        let smooth = m.clampedToExtent()
+            .applyingGaussianBlur(sigma: sigma)
+            .applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: k, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: k, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: k, w: 0),
+                "inputBiasVector": CIVector(x: 0.5 - k * cut, y: 0.5 - k * cut, z: 0.5 - k * cut, w: 0),
+            ])
+            .applyingFilter("CIColorClamp", parameters: [:])
+            .cropped(to: m.extent)
+        let near = CIImage(cgImage: area).clampedToExtent().applyingGaussianBlur(sigma: sigma).cropped(to: m.extent)
+        let out = smooth.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: m, kCIInputMaskImageKey: near])
+        return maskContext.createCGImage(out, from: m.extent, format: .L8, colorSpace: CGColorSpaceCreateDeviceGray())
     }
 
     /// 按遮罩把图抠出来（遮罩的灰度就是透明度）；cropped 时裁到留下部分的外框。遮罩全黑返回 nil
