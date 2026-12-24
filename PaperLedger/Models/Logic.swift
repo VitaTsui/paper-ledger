@@ -547,3 +547,20 @@ struct GroupBox: Equatable {
         return min(max(s, CGFloat(lo)), CGFloat(max(lo, hi)))
     }
 }
+
+/// 修掉已经存进库的 NaN 大小 / 角度（0.8.45 及以前，双指捏到两指重合时手势报 NaN 被直接存下）。
+/// 不修的话这些元素在页面上看不见，选中就闪退
+enum PageItemRepair {
+    @discardableResult
+    static func run(in context: ModelContext) -> Int {
+        guard let items = try? context.fetch(FetchDescriptor<PageItem>()) else { return 0 }
+        var n = 0
+        for it in items where !it.scale.isFinite || !it.rotation.isFinite {
+            if !it.scale.isFinite { it.scale = 1 }
+            if !it.rotation.isFinite { it.rotation = 0 }
+            n += 1
+        }
+        if n > 0 { try? context.save() }
+        return n
+    }
+}

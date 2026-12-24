@@ -89,6 +89,7 @@ struct RootView: View {
             Seed.bulkIfRequested(context)
             Seed.pensIfRequested(context)
             #endif
+            PageItemRepair.run(in: context)
             Recurrence.generateDue(in: context)
             _ = await FX.resolvePending(in: context)
             #if DEBUG

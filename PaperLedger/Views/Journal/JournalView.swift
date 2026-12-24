@@ -318,20 +318,22 @@ struct DayPageView: View {
         // 两指按住不动 0.5 秒会先触发长按选中，之后的缩放作用于它，这是预期的
         .simultaneousGesture(
             MagnifyGesture()
-                .updating($pinch) { v, s, _ in s = v.magnification }
+                .updating($pinch) { v, s, _ in s = GestureReading.magnification(v.magnification) }
                 .onEnded { v in
-                    if group != nil { commitGroup(GroupTransform(scale: v.magnification)); return }
+                    let m = GestureReading.magnification(v.magnification)
+                    if group != nil { commitGroup(GroupTransform(scale: m)); return }
                     guard let sel = selected else { return }
-                    sel.scale = ItemScale.clamp(sel.scale * v.magnification)
+                    sel.scale = ItemScale.clamp(sel.scale * m)
                 }
         )
         .simultaneousGesture(
             RotateGesture()
-                .updating($twist) { v, s, _ in s = v.rotation }
+                .updating($twist) { v, s, _ in s = GestureReading.rotation(v.rotation) }
                 .onEnded { v in
-                    if group != nil { commitGroup(GroupTransform(rotation: v.rotation.degrees)); return }
+                    let r = GestureReading.rotation(v.rotation).degrees
+                    if group != nil { commitGroup(GroupTransform(rotation: r)); return }
                     guard let sel = selected else { return }
-                    sel.rotation = AngleMath.normalized(sel.rotation + v.rotation.degrees)
+                    sel.rotation = AngleMath.normalized(sel.rotation + r)
                 }
         )
         .overlay(alignment: .top) {
@@ -1664,6 +1666,13 @@ struct PeriodBudgetHint: View {
 
 
 // MARK: - 角度
+
+/// 系统双指手势读数的入口：两指捏到几乎重合时，RotateGesture / MagnifyGesture 会报出 NaN（真机崩溃日志里
+/// 选中贴纸的角度是 NaN，底栏 Int(NaN) 直接闪退）。读不出有效值的这一下当作「没转 / 没缩放」，NaN 不进数据
+enum GestureReading {
+    static func rotation(_ a: Angle) -> Angle { a.degrees.isFinite ? a : .zero }
+    static func magnification(_ m: CGFloat) -> CGFloat { m.isFinite && m > 0 ? m : 1 }
+}
 
 enum AngleMath {
     /// 角度统一换算到 (-180, 180]
