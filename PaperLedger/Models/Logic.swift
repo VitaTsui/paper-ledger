@@ -298,7 +298,7 @@ enum Stats {
 enum Seed {
     /// 默认分类的版本。新版本加的默认分类，老用户启动时补一次；之后用户自己删了也不会再加回来
     private static let versionKey = "defaultCategoriesVersion"
-    private static let currentVersion = 4
+    private static let currentVersion = 5
 
     /// v2 新增：AI、订阅（排在「其他」前面）。v2 时叫「会员」，v3 改名「订阅」
     private static let addedInV2: [(String, String, String)] = [
@@ -313,6 +313,9 @@ enum Seed {
         ("聚会", "users-three", "#E8B86D"), ("随礼", "hand-heart", "#E07A5F"),
     ]
 
+    /// v5 新增：停车（排在「交通」后面）
+    private static let addedInV5: (String, String, String) = ("停车", "letter-circle-p", "#6E8FB3")
+
     static func ifNeeded(_ context: ModelContext) {
         let count = (try? context.fetchCount(FetchDescriptor<LedgerCategory>())) ?? 0
         guard count == 0 else {
@@ -320,7 +323,7 @@ enum Seed {
             return
         }
         let expense: [(String, String, String)] = [
-            ("餐饮", "bowl-food", "#E8A87C"), ("饮品", "coffee", "#C9A27E"), ("交通", "bus", "#7FA7C9"),
+            ("餐饮", "bowl-food", "#E8A87C"), ("饮品", "coffee", "#C9A27E"), ("交通", "bus", "#7FA7C9"), addedInV5,
             ("购物", "shopping-bag", "#E5989B"), ("日用", "toilet-paper", "#A7C4A0"), ("住房", "house", "#B5A0C9"),
             ("娱乐", "game-controller", "#F2C46D"), ("医疗", "pill", "#8CC7C0"), ("学习", "book-open", "#9DB4E0"),
             ("人情", "gift", "#F0A6CA"), ("宠物", "cat", "#D4B483"),
@@ -348,6 +351,7 @@ enum Seed {
             addBeforeOther(addedInV3, context)
         }
         if version < 4 { addBeforeOther(addedInV4, context) }
+        if version < 5 { addAfterTransport(addedInV5, context) }
         UserDefaults.standard.set(currentVersion, forKey: versionKey)
     }
 
@@ -357,6 +361,22 @@ enum Seed {
         let list = (try? context.fetch(FetchDescriptor<LedgerCategory>(predicate: #Predicate { $0.kindRaw == expense }))) ?? []
         guard !list.contains(where: { $0.name == "订阅" }) else { return }
         list.first { $0.name == "会员" }?.name = "订阅"
+    }
+
+    /// 加在「交通」后面；没有「交通」（用户删了）就加在「其他」前面。同名已存在就跳过
+    private static func addAfterTransport(_ c: (String, String, String), _ context: ModelContext) {
+        let expense = EntryKind.expense.rawValue
+        var list = (try? context.fetch(FetchDescriptor<LedgerCategory>(
+            predicate: #Predicate { $0.kindRaw == expense }, sortBy: [SortDescriptor(\.sortOrder)]))) ?? []
+        guard !list.contains(where: { $0.name == c.0 }) else { return }
+        guard let i = list.firstIndex(where: { $0.name == "交通" }) else {
+            addBeforeOther([c], context)
+            return
+        }
+        let new = LedgerCategory(name: c.0, icon: c.1, colorHex: c.2, kind: .expense, sortOrder: 0)
+        context.insert(new)
+        list.insert(new, at: i + 1)
+        for (i, c) in list.enumerated() { c.sortOrder = i }
     }
 
     private static func addBeforeOther(_ added: [(String, String, String)], _ context: ModelContext) {
@@ -525,5 +545,22 @@ struct GroupBox: Equatable {
         guard let lo = itemScales.map({ ItemScale.min / $0 }).max(),
               let hi = itemScales.map({ ItemScale.max / $0 }).min() else { return s }
         return min(max(s, CGFloat(lo)), CGFloat(max(lo, hi)))
+    }
+}
+
+/// 修掉已经存进库的 NaN 大小 / 角度（0.8.45 及以前，双指捏到两指重合时手势报 NaN 被直接存下）。
+/// 不修的话这些元素在页面上看不见，选中就闪退
+enum PageItemRepair {
+    @discardableResult
+    static func run(in context: ModelContext) -> Int {
+        guard let items = try? context.fetch(FetchDescriptor<PageItem>()) else { return 0 }
+        var n = 0
+        for it in items where !it.scale.isFinite || !it.rotation.isFinite {
+            if !it.scale.isFinite { it.scale = 1 }
+            if !it.rotation.isFinite { it.rotation = 0 }
+            n += 1
+        }
+        if n > 0 { try? context.save() }
+        return n
     }
 }

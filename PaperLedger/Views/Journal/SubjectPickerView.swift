@@ -50,6 +50,7 @@ struct SubjectPickerView: View {
             _caption = State(initialValue: s.caption)
             _captionAlign = State(initialValue: CaptionAlign(rawValue: s.captionAlign) ?? .center)
             _crop = State(initialValue: Self.rect(s.crop))
+            _strokes = State(initialValue: s.style == .cutout ? s.strokes : [])
         } else if let p = paperEditing {
             _caption = State(initialValue: p.caption)
             _captionAlign = State(initialValue: CaptionAlign(rawValue: p.captionAlign) ?? .center)
@@ -84,6 +85,9 @@ struct SubjectPickerView: View {
     /// 抠主体用的照片：整张，或框选的那一块
     @State private var workPhoto: UIImage?
     @State private var showRegion = false
+    /// 编辑主体：系统找的主体缺了 / 多了，魔术擦、擦除、恢复（坐标相对于 workPhoto）
+    @State private var strokes: [BrushStroke] = []
+    @State private var showTouchUp = false
     /// 原图 / 拍立得：裁剪整张照片
     @State private var showPhotoCrop = false
     /// 这台设备根本不能抠主体（模拟器）：不给「主体」和框选
@@ -101,7 +105,7 @@ struct SubjectPickerView: View {
     /// 当前做法用的原图（未裁剪）
     private var sourceArt: CGImage? {
         if !isPaper, mode == .photo { return photoArt }
-        return selected.isEmpty ? nil : subjectArt
+        return subjectArt
     }
 
     var body: some View {
@@ -116,7 +120,7 @@ struct SubjectPickerView: View {
 
                 Text(hint)
                     .font(Theme.hand(14))
-                    .foregroundStyle(error != nil && picksSubjects ? Theme.expense : Theme.inkSoft)
+                    .foregroundStyle(error != nil && picksSubjects && subjectArt == nil ? Theme.expense : Theme.inkSoft)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity)
 
@@ -128,7 +132,7 @@ struct SubjectPickerView: View {
                     paperButtons
                 } else {
                     Button { saveSticker() } label: {
-                        pill(mode == .subject && !selected.isEmpty ? "贴上（\(selected.count)）" : "贴上", filled: true)
+                        pill(mode == .subject && selected.count > 1 ? "贴上（\(selected.count)）" : "贴上", filled: true)
                     }
                     .buttonStyle(.plain)
                     .disabled(!canSave)
@@ -152,8 +156,22 @@ struct SubjectPickerView: View {
                     guard r != region else { return }
                     region = r
                     crop = CropMath.full
+                    strokes = []          // 涂抹的位置是相对原来那块的，换了范围就对不上了
                     workPhoto = SubjectLifter.region(photo, regionArray)
                     Task { await analyze() }
+                }
+            }
+            .sheet(isPresented: $showTouchUp) {
+                if let analysis {
+                    SubjectTouchUpSheet(photo: analysis.image,
+                                        base: (try? SubjectLifter.mask(analysis, instances: selected, strokes: [])) ??
+                                            SubjectLifter.blankMask(analysis.image.width, analysis.image.height),
+                                        strokes: strokes) { s in
+                        guard s != strokes else { return }
+                        strokes = s
+                        crop = CropMath.full   // 主体的外框变了，原来的裁剪框对不上了
+                        select(selected)
+                    }
                 }
             }
             .sheet(isPresented: $showPhotoCrop) {
@@ -188,7 +206,7 @@ struct SubjectPickerView: View {
 
     private var canSave: Bool {
         switch mode {
-        case .subject: return analysis != nil && !selected.isEmpty
+        case .subject: return subjectArt != nil
         case .photo, .polaroid: return true
         }
     }
@@ -229,17 +247,25 @@ struct SubjectPickerView: View {
     /// 原图做法的裁剪在白边那一行的预览里（和白边一起看），这里不重复
     @ViewBuilder private var toolRow: some View {
         if picksSubjects, !liftUnsupported, !working {
-            toolButton(CropMath.isFull(region) ? "框选范围" : "重新框选", active: !CropMath.isFull(region)) { showRegion = true }
+            HStack(spacing: 10) {
+                toolButton(CropMath.isFull(region) ? "框选范围" : "重新框选", icon: "crop", active: !CropMath.isFull(region)) { showRegion = true }
+                if analysis != nil {
+                    toolButton(strokes.isEmpty ? "编辑主体" : "已编辑", icon: "wand.and.stars", active: !strokes.isEmpty) {
+                        showTouchUp = true
+                    }
+                    .accessibilityLabel("编辑主体")
+                }
+            }
         } else if !isPaper, mode == .polaroid, photoArt != nil {
-            toolButton(CropMath.isFull(crop) ? "裁剪" : "已裁剪", active: !CropMath.isFull(crop)) { showPhotoCrop = true }
+            toolButton(CropMath.isFull(crop) ? "裁剪" : "已裁剪", icon: "crop", active: !CropMath.isFull(crop)) { showPhotoCrop = true }
                 .accessibilityLabel("裁剪照片")
         }
     }
 
-    private func toolButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func toolButton(_ title: String, icon: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
-                Image(systemName: "crop").font(.system(size: 13, weight: .semibold))
+                Image(systemName: icon).font(.system(size: 13, weight: .semibold))
                 Text(title)
             }
             .font(Theme.hand(14)).foregroundStyle(active ? Theme.accent : Theme.ink)
@@ -261,15 +287,16 @@ struct SubjectPickerView: View {
         if let error {
             if liftUnsupported { return error + (isPaper ? "。可以用原图或明信片" : "。可以换成「原图」或「拍立得」") }
             // 找不到主体：多半是图里东西太多（几十个一样显眼的，系统分不出哪个是主体）
+            if subjectArt != nil { return "已用「编辑主体」做出主体；点右边的小图看大图、裁剪" }
             return CropMath.isFull(region)
-                ? "没找到明显的主体。图里东西很多时，点「框选范围」框出想要的一小块再找"
-                : "这块里也没找到主体，框小一点试试（一次框 1～4 个最准）"
+                ? "没找到明显的主体。图里东西很多时，点「框选范围」框出想要的一小块再找，或点「编辑主体」从整张开始擦掉背景"
+                : "这块里也没找到主体，框小一点试试（一次框 1～4 个最准），或点「编辑主体」从整张开始擦掉背景"
         }
         if working { return "正在找照片里的主体…" }
         guard let analysis else { return "" }
-        return selected.isEmpty
+        return selected.isEmpty && strokes.isEmpty
             ? "找到 \(analysis.instances.count) 个主体，点照片里想要的那个（可多选）"
-            : "已选 \(selected.count) 个，再点可以取消；点右边的小图看大图、裁剪"
+            : "再点主体可以取消；缺了或多了一块，点「编辑主体」擦掉、补回"
     }
 
     /// 白边宽度 + 成品小图（点开看大图、裁剪）
@@ -351,10 +378,10 @@ struct SubjectPickerView: View {
             Button { finishPaper(.postcard) } label: { pill("明信片", filled: analysis == nil) }
             if analysis != nil {
                 Button { finishPaper(.subject) } label: {
-                    pill(selected.isEmpty ? "用主体" : "用主体（\(selected.count)）", filled: true)
+                    pill(selected.count > 1 ? "用主体（\(selected.count)）" : "用主体", filled: true)
                 }
-                .disabled(selected.isEmpty)
-                .opacity(selected.isEmpty ? 0.5 : 1)
+                .disabled(subjectArt == nil)
+                .opacity(subjectArt == nil ? 0.5 : 1)
             }
         }
         .buttonStyle(.plain)
@@ -407,6 +434,7 @@ struct SubjectPickerView: View {
         error = nil
         analysis = nil
         selected = IndexSet()
+        let keepStrokes = strokes
         highlight = nil
         subjectArt = nil
         let result: Result<SubjectLifter.Analysis, Error> = await Task.detached {
@@ -416,12 +444,15 @@ struct SubjectPickerView: View {
         switch result {
         case .success(let a):
             analysis = a
+            strokes = keepStrokes
             let before = IndexSet((editing?.subjects ?? []).filter { a.instances.contains($0) })
             if !before.isEmpty {
                 select(before)                                   // 编辑：恢复上次选的主体和裁剪
                 if editing?.style == .cutout { crop = Self.rect(editing?.crop ?? []) }
             } else if a.instances.count == 1 {
                 select(a.instances)                              // 只有一个主体就直接选上
+            } else if !strokes.isEmpty {
+                select(IndexSet())                               // 只涂过、没选主体
             }
         case .failure(let e):
             error = e.localizedDescription
@@ -429,6 +460,11 @@ struct SubjectPickerView: View {
             if case SubjectLifter.LiftError.unsupported = e {
                 liftUnsupported = true
                 if mode == .subject { mode = .photo }
+            } else {
+                // 没找到主体：给一张空白的，可以用涂抹自己涂出来
+                analysis = await Task.detached { SubjectLifter.blank(photo) }.value
+                strokes = keepStrokes
+                if !strokes.isEmpty { select(IndexSet()) }
             }
         }
     }
@@ -441,12 +477,15 @@ struct SubjectPickerView: View {
         select(s)
     }
 
-    /// 选中的主体在照片上亮起来（其余部分压暗）
+    /// 选中的主体（加上编辑主体里的修改）在照片上亮起来，其余部分压暗
     private func select(_ s: IndexSet) {
         selected = s
-        if let analysis, !s.isEmpty {
-            highlight = (try? SubjectLifter.cutout(analysis, instances: s, cropped: false)).map { UIImage(cgImage: $0) }
-            subjectArt = try? SubjectLifter.cutout(analysis, instances: s, cropped: true)
+        if let analysis, !s.isEmpty || !strokes.isEmpty,
+           let mask = try? SubjectLifter.mask(analysis, instances: s, strokes: strokes),
+           let full = SubjectLifter.compose(analysis.image, mask: mask, cropped: false),
+           let box = SubjectLifter.bounds(of: mask) {
+            highlight = UIImage(cgImage: full)
+            subjectArt = full.cropping(to: box)
         } else {
             highlight = nil
             subjectArt = nil
@@ -507,6 +546,7 @@ struct SubjectPickerView: View {
         }
         let bordered = style != .polaroid
         sticker.subjects = subjects
+        sticker.strokes = style == .cutout ? strokes : []
         sticker.region = style == .cutout ? regionArray : []
         sticker.cornerRaw = style == .cutout || corner == .none ? "" : corner.rawValue
         sticker.art = art.map(StickerBaker.png)

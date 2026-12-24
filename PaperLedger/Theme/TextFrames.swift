@@ -290,11 +290,7 @@ struct PuffCloud: View {
             let w = g.size.width, h = g.size.height, r: CGFloat = min(14, h / 3)
             let inner = CGRect(x: r, y: r, width: max(w - 2 * r, 1), height: max(h - 2 * r, 1))
             let nx = max(2, Int(inner.width / (r * 1.3))), ny = max(1, Int(inner.height / (r * 1.3)))
-            let pts: [CGPoint] =
-                (0...nx).map { CGPoint(x: inner.minX + inner.width * CGFloat($0) / CGFloat(nx), y: inner.minY) } +
-                (0...nx).map { CGPoint(x: inner.minX + inner.width * CGFloat($0) / CGFloat(nx), y: inner.maxY) } +
-                (0...ny).map { CGPoint(x: inner.minX, y: inner.minY + inner.height * CGFloat($0) / CGFloat(ny)) } +
-                (0...ny).map { CGPoint(x: inner.maxX, y: inner.minY + inner.height * CGFloat($0) / CGFloat(ny)) }
+            let pts = Self.rim(inner, nx: nx, ny: ny)
             ZStack {
                 Rectangle().fill(fill).frame(width: inner.width, height: inner.height).position(x: w / 2, y: h / 2)
                 ForEach(Array(pts.enumerated()), id: \.offset) { i, pt in
@@ -304,6 +300,19 @@ struct PuffCloud: View {
             .compositingGroup()
             .opacity(alpha)
         }
+    }
+
+    /// 内框四条边上等分的点：上边、下边、左边、右边依次排（圆的大小按序号交替）。
+    /// 写成一个函数逐段算：原来四段 map 用 + 拼成一个表达式，Xcode 26 的编译器类型推断超时，编不过
+    static func rim(_ inner: CGRect, nx: Int, ny: Int) -> [CGPoint] {
+        var pts: [CGPoint] = []
+        for y in [inner.minY, inner.maxY] {
+            for i in 0...nx { pts.append(CGPoint(x: inner.minX + inner.width * CGFloat(i) / CGFloat(nx), y: y)) }
+        }
+        for x in [inner.minX, inner.maxX] {
+            for i in 0...ny { pts.append(CGPoint(x: x, y: inner.minY + inner.height * CGFloat(i) / CGFloat(ny))) }
+        }
+        return pts
     }
 }
 

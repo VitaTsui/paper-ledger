@@ -104,6 +104,8 @@ extension View {
         safeAreaInset(edge: .top, spacing: 0) {
             PeriodSwitcher(period: period)
                 .padding([.horizontal, .top])
+                // 和下面的内容留点空：不留的话第一张卡片贴着「xxxx年x月账期」那行
+                .padding(.bottom, 10)
                 .background(Theme.desk)
         }
     }
